@@ -1,0 +1,330 @@
+diff --git a/backends/exllamav3/model.py b/backends/exllamav3/model.py
+index 63972f9..d5081df 100644
+--- a/backends/exllamav3/model.py
++++ b/backends/exllamav3/model.py
+@@ -2,6 +2,7 @@ import asyncio
+ from collections import OrderedDict
+ from dataclasses import dataclass
+ import gc
++import os
+ import pathlib
+ import re
+ import time
+@@ -241,6 +242,7 @@ class ExllamaV3Container:
+     tool_format: Optional[str] = None
+     harmony: bool = False
+     muse_glimmer: bool = False
++    inkling2: bool = False
+     reasoning_budget_tokens: Optional[int] = None
+     reasoning_budget_message: Optional[str] = None
+ 
+@@ -858,10 +860,22 @@ class ExllamaV3Container:
+                     "settings in the model config; they will be ignored."
+                 )
+ 
+-        # Resolve "auto" reasoning tokens. Harmony and Glimmer carry reasoning
+-        # in their message structure, so tags don't apply there
++        # Inkling-2 message format (content-type tokens). Detected from the
++        # tokenizer like the two above, or selected with tool_format: inkling2
++        inkling_tokens = (
++            "<|message_model|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>"
++        )
++        self.inkling2 = not self.harmony and not self.muse_glimmer and (
++            self.tool_format in ("inkling2", "inkling2_loop")
++            or all(self.tokenizer.single_id(token) is not None for token in inkling_tokens)
++        )
++        if self.inkling2:
++            xlogger.info("Using the Inkling-2 message format for reasoning and tool call parsing.")
++
++        # Resolve "auto" reasoning tokens. Harmony, Glimmer and Inkling carry
++        # reasoning in their message structure, so tags don't apply there
+         reasoning_evidence = "config"
+-        if self.harmony or self.muse_glimmer:
++        if self.harmony or self.muse_glimmer or self.inkling2:
+             self.reasoning_start_token = None
+             self.reasoning_end_token = None
+         elif self.reasoning and not self.reasoning_explicit:
+@@ -883,6 +897,8 @@ class ExllamaV3Container:
+             summary = "Harmony message format"
+         elif self.muse_glimmer:
+             summary = "Muse Glimmer message format"
++        elif self.inkling2:
++            summary = "Inkling-2 message format"
+         else:
+             parts = []
+             if self.tool_format:
+@@ -1096,6 +1112,10 @@ class ExllamaV3Container:
+                 async for value in self.warmup_gen():
+                     yield value
+ 
++            # Restore a saved CPU MoE expert placement, after the warmup passes so
++            # their routing doesn't disturb it
++            await self.load_moe_placement()
++
+             # Create async generator
+             await self.create_generator()
+ 
+@@ -1113,6 +1133,77 @@ class ExllamaV3Container:
+             async with self.load_condition:
+                 self.load_condition.notify_all()
+ 
++    def _moe_placement_meta(self):
++        return {"model": self.model_dir.name}
++
++    async def load_moe_placement(self):
++        """
++        Apply the CPU MoE expert placement saved at EXL3_MOE_PLACEMENT_LOAD, if set:
++        experts that were hot when it was saved start GPU-resident, and dynamic placement
++        keeps adapting from there. Needs the local exllamav3 placement patch
++        (patches/exl3_moe_split_placement.patch); a failure is logged and loading continues.
++        """
++
++        path = os.environ.get("EXL3_MOE_PLACEMENT_LOAD")
++        if not path:
++            return
++        if not os.path.isfile(path):
++            xlogger.info(f"No saved expert placement at {path}; starting cold.")
++            return
++        try:
++            from exllamav3.modules.block_sparse_mlp_cpu import load_split_placement
++        except ImportError:
++            xlogger.warning(
++                "EXL3_MOE_PLACEMENT_LOAD is set, but the installed exllamav3 lacks the "
++                "placement patch (patches/exl3_moe_split_placement.patch). Starting cold."
++            )
++            return
++
++        started = time.perf_counter()
++        try:
++            applied, swaps, skipped = await asyncio.to_thread(
++                load_split_placement,
++                self.config.infer_params,
++                path,
++                self._moe_placement_meta(),
++            )
++        except Exception as exc:
++            xlogger.warning(f"Could not load expert placement {path}: {exc}")
++            return
++        msg = (
++            f"Loaded expert placement {path}: {applied} layers, {swaps} experts "
++            f"moved in {time.perf_counter() - started:.1f} s"
++        )
++        if skipped:
++            msg += f" ({len(skipped)} layers skipped: split size or model differs)"
++        xlogger.info(msg)
++
++    def save_moe_placement(self):
++        """Save the current CPU MoE expert placement to EXL3_MOE_PLACEMENT_SAVE, if set."""
++
++        path = os.environ.get("EXL3_MOE_PLACEMENT_SAVE")
++        if not path or self.config is None:
++            return
++        try:
++            from exllamav3.modules.block_sparse_mlp_cpu import save_split_placement
++        except ImportError:
++            xlogger.warning(
++                "EXL3_MOE_PLACEMENT_SAVE is set, but the installed exllamav3 lacks the "
++                "placement patch (patches/exl3_moe_split_placement.patch). Not saved."
++            )
++            return
++        try:
++            n = save_split_placement(
++                self.config.infer_params, path, self._moe_placement_meta()
++            )
++        except Exception as exc:
++            xlogger.warning(f"Could not save expert placement to {path}: {exc}")
++            return
++        if n:
++            xlogger.info(f"Saved expert placement for {n} layers to {path}")
++        else:
++            xlogger.warning("No dynamic expert placement to save (is the CPU split active?)")
++
+     async def warmup_gen(self):
+         """
+         Run exllamav3's warmup on the loaded model in a worker thread, yielding
+@@ -1378,6 +1469,10 @@ class ExllamaV3Container:
+             # Clear the image embedding cache
+             clear_image_embedding_cache()
+ 
++            # Keep the learned expert placement for the next load, while the
++            # generator (and the CPU MoE workers it drives) is still up
++            self.save_moe_placement()
++
+             # Retire the generator while the cache tensors are still there:
+             # closing it persists what is only in VRAM to the disk cache, and
+             # releases the host tiers through the tensor-parallel ranks
+diff --git a/endpoints/OAI/utils/chat_completion.py b/endpoints/OAI/utils/chat_completion.py
+index 99a317c..399513d 100644
+--- a/endpoints/OAI/utils/chat_completion.py
++++ b/endpoints/OAI/utils/chat_completion.py
+@@ -45,6 +45,7 @@ from endpoints.OAI.utils.stream_parser import (
+     REASONING,
+     ChannelStreamParser,
+     GlimmerStreamParser,
++    InklingStreamParser,
+     HarmonyStreamParser,
+     TagStreamParser,
+ )
+@@ -141,8 +142,8 @@ def _resolve_start_in_reasoning(prompt: str, data: ChatCompletionRequest) -> boo
+     """Determine whether generation starts inside a reasoning block."""
+ 
+     mc = model.container
+-    if mc.harmony or mc.muse_glimmer:
+-        # Harmony and Glimmer message headers determine the channel; there
++    if mc.harmony or mc.muse_glimmer or getattr(mc, "inkling2", False):
++        # Harmony, Glimmer and Inkling message headers determine the channel; there
+         # is no ambiguity for the parser to resolve, except for a continued
+         # message, whose header is in the prompt
+         return _continued_field(data) == "reasoning_content"
+@@ -377,9 +378,32 @@ async def format_messages_with_template(
+     template_vars = unwrap(existing_template_vars, {})
+     mm_embeddings = MultimodalEmbeddingWrapper() if model.container.use_vision else None
+ 
++    # Local (Inkling-2): a vision model whose chat template renders image parts itself names the
++    # placeholder the template emits per image (image_placeholder). The content parts then reach the
++    # template as a list, and each placeholder in the rendered prompt is replaced by an image's alias.
++    # Inkling-2 needs this: an image is a message of its own (<|content_image|>), not text inside one.
++    image_placeholder = (
++        getattr(model.container.vision_model, "image_placeholder", None) if mm_embeddings else None
++    )
++
+     # Convert all messages to a dictionary representation
+     message_dicts: List[dict] = []
+     for message in messages:
++        if isinstance(message.content, list) and image_placeholder:
++            parts = []
++            for content in message.content:
++                if content.type == "text":
++                    parts.append({"type": "text", "text": content.text})
++                elif content.type == "image_url":
++                    await mm_embeddings.add(model.container, content.image_url.url)
++                    parts.append({"type": "image"})
++
++            message_dict = message.model_dump(exclude_none=True)
++            message_dict["content"] = parts
++            _expose_reasoning(message_dict)
++            message_dicts.append(message_dict)
++            continue
++
+         if isinstance(message.content, list):
+             concatenated_content = ""
+             for content in message.content:
+@@ -426,6 +450,17 @@ async def format_messages_with_template(
+     template_vars.update({"messages": message_dicts, **special_tokens_dict})
+ 
+     prompt = await model.container.prompt_template.render(template_vars)
++
++    if image_placeholder and mm_embeddings.text_alias:
++        found = prompt.count(image_placeholder)
++        if found != len(mm_embeddings.text_alias):
++            xlogger.warning(
++                f"The chat template rendered {found} image placeholders for "
++                f"{len(mm_embeddings.text_alias)} images."
++            )
++        for alias in mm_embeddings.text_alias:
++            prompt = prompt.replace(image_placeholder, alias, 1)
++
+     return prompt, mm_embeddings, template_vars
+ 
+ 
+@@ -757,6 +792,8 @@ def _reasoning_budget_injection(mc, message: str) -> Optional[str]:
+         suffix = "<|end|><|start|>assistant<|channel|>final<|message|>"
+     elif mc.muse_glimmer:
+         suffix = "<|eom|><|start|>assistant to=user<|message|>"
++    elif getattr(mc, "inkling2", False):
++        suffix = "<|end_message|><|message_model|><|content_text|>"
+     elif mc.reasoning and mc.reasoning_start_token and mc.reasoning_end_token:
+         suffix = mc.reasoning_end_token
+     else:
+@@ -814,6 +851,12 @@ async def _chat_stream_collector(
+         use_think = False
+         use_tool = False
+         parser = GlimmerStreamParser(initial_channel)
++    elif getattr(mc, "inkling2", False):
++        # Same for Inkling-2, with content-type tokens in place of channels
++        tool_format = "inkling2"
++        use_think = False
++        use_tool = False
++        parser = InklingStreamParser(initial_channel)
+     else:
+         tool_format = mc.tool_format
+         t_tool_start, t_tool_end = get_toolcall_tags(tool_format)
+diff --git a/endpoints/OAI/utils/stream_parser.py b/endpoints/OAI/utils/stream_parser.py
+index 5e9995d..e1a83c8 100644
+--- a/endpoints/OAI/utils/stream_parser.py
++++ b/endpoints/OAI/utils/stream_parser.py
+@@ -387,6 +387,53 @@ class GlimmerStreamParser(ChannelStreamParser):
+         return CONTENT
+ 
+ 
++class InklingStreamParser(ChannelStreamParser):
++    """
++    Splits generated text in the Inkling-2 message format into
++    reasoning/content/tool channels.
++
++    Every message starts with `<|message_model|>`, an optional name, then a
++    content-type token that opens the body; `<|end_message|>` ends it:
++
++        <|message_model|><|content_thinking|>...reasoning...<|end_message|>
++        <|message_model|><|content_text|>...content...<|end_message|>
++        <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
++
++    The content-type token, not the header, gives the channel. Generation
++    begins before the first `<|message_model|>`; the turn ends with
++    `<|content_model_end_sampling|>`, a stop token. Tool messages are parsed
++    with the "inkling2" tool format.
++    """
++
++    _BODY_TOKENS = {
++        "<|content_thinking|>": REASONING,
++        "<|content_text|>": CONTENT,
++        "<|content_invoke_tool_json|>": TOOL,
++    }
++    _TOKENS = ["<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>", *_BODY_TOKENS]
++    _TOOL_END = "<|end_message|>"
++
++    def _resolve_channel(self, header: str) -> str:
++        # Headers carry a tool name at most; text messages are the default
++        return CONTENT
++
++    def _handle_token(self, token: str, events: list):
++        channel = self._BODY_TOKENS.get(token)
++        if channel is not None:
++            if self._state == self._HEADER:
++                self._channel = channel
++                if channel == TOOL:
++                    events.append((TOOL, self._header + token))
++                self._state = self._BODY
++            return
++
++        # <|message_model|> and the end tokens begin a new message header
++        if self._state == self._BODY and self._channel == TOOL:
++            events.append((TOOL, self._TOOL_END))
++        self._state = self._HEADER
++        self._header = ""
++
++
+ def _merge_events(events: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+     """Merge consecutive events on the same channel."""
+ 
+diff --git a/endpoints/OAI/utils/tools.py b/endpoints/OAI/utils/tools.py
+index 469439c..37d519f 100644
+--- a/endpoints/OAI/utils/tools.py
++++ b/endpoints/OAI/utils/tools.py
+@@ -14,6 +14,7 @@ from endpoints.OAI.utils.toolcall_formats import (
+     glm4_5,
+     harmony,
+     hy3,
++    inkling2,
+     muse_glimmer,
+     deepseek_v4,
+     deepseek_v41,
+@@ -46,6 +47,8 @@ ALL_TOOLCALL_FORMATS = {
+     "olmo3": olmo3,
+     "olmo": olmo3,
+     "hy3": hy3,
++    "inkling2": inkling2,
++    "inkling2_loop": inkling2,
+     "hy_v3": hy3,
+     "laguna": glm4_5,
+     "poolside_v1": glm4_5,

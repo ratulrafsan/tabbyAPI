@@ -1,0 +1,112 @@
+diff --git a/backends/exllamav3/model.py b/backends/exllamav3/model.py
+index 51c7352..4da3ae1 100644
+--- a/backends/exllamav3/model.py
++++ b/backends/exllamav3/model.py
+@@ -2,6 +2,7 @@ import asyncio
+ from collections import OrderedDict
+ from dataclasses import dataclass
+ import gc
++import os
+ import pathlib
+ import re
+ import time
+@@ -1029,6 +1030,10 @@ class ExllamaV3Container:
+                 async for value in self.warmup_gen():
+                     yield value
+ 
++            # Restore a saved CPU MoE expert placement, after the warmup passes so
++            # their routing doesn't disturb it
++            await self.load_moe_placement()
++
+             # Create async generator
+             await self.create_generator()
+ 
+@@ -1046,6 +1051,77 @@ class ExllamaV3Container:
+             async with self.load_condition:
+                 self.load_condition.notify_all()
+ 
++    def _moe_placement_meta(self):
++        return {"model": self.model_dir.name}
++
++    async def load_moe_placement(self):
++        """
++        Apply the CPU MoE expert placement saved at EXL3_MOE_PLACEMENT_LOAD, if set:
++        experts that were hot when it was saved start GPU-resident, and dynamic placement
++        keeps adapting from there. Needs the local exllamav3 placement patch
++        (patches/exl3_moe_split_placement.patch); a failure is logged and loading continues.
++        """
++
++        path = os.environ.get("EXL3_MOE_PLACEMENT_LOAD")
++        if not path:
++            return
++        if not os.path.isfile(path):
++            xlogger.info(f"No saved expert placement at {path}; starting cold.")
++            return
++        try:
++            from exllamav3.modules.block_sparse_mlp_cpu import load_split_placement
++        except ImportError:
++            xlogger.warning(
++                "EXL3_MOE_PLACEMENT_LOAD is set, but the installed exllamav3 lacks the "
++                "placement patch (patches/exl3_moe_split_placement.patch). Starting cold."
++            )
++            return
++
++        started = time.perf_counter()
++        try:
++            applied, swaps, skipped = await asyncio.to_thread(
++                load_split_placement,
++                self.config.infer_params,
++                path,
++                self._moe_placement_meta(),
++            )
++        except Exception as exc:
++            xlogger.warning(f"Could not load expert placement {path}: {exc}")
++            return
++        msg = (
++            f"Loaded expert placement {path}: {applied} layers, {swaps} experts "
++            f"moved in {time.perf_counter() - started:.1f} s"
++        )
++        if skipped:
++            msg += f" ({len(skipped)} layers skipped: split size or model differs)"
++        xlogger.info(msg)
++
++    def save_moe_placement(self):
++        """Save the current CPU MoE expert placement to EXL3_MOE_PLACEMENT_SAVE, if set."""
++
++        path = os.environ.get("EXL3_MOE_PLACEMENT_SAVE")
++        if not path or self.config is None:
++            return
++        try:
++            from exllamav3.modules.block_sparse_mlp_cpu import save_split_placement
++        except ImportError:
++            xlogger.warning(
++                "EXL3_MOE_PLACEMENT_SAVE is set, but the installed exllamav3 lacks the "
++                "placement patch (patches/exl3_moe_split_placement.patch). Not saved."
++            )
++            return
++        try:
++            n = save_split_placement(
++                self.config.infer_params, path, self._moe_placement_meta()
++            )
++        except Exception as exc:
++            xlogger.warning(f"Could not save expert placement to {path}: {exc}")
++            return
++        if n:
++            xlogger.info(f"Saved expert placement for {n} layers to {path}")
++        else:
++            xlogger.warning("No dynamic expert placement to save (is the CPU split active?)")
++
+     async def warmup_gen(self):
+         """
+         Run exllamav3's warmup on the loaded model in a worker thread, yielding
+@@ -1300,6 +1376,10 @@ class ExllamaV3Container:
+             # Clear the image embedding cache
+             clear_image_embedding_cache()
+ 
++            # Keep the learned expert placement for the next load, while the
++            # generator (and the CPU MoE workers it drives) is still up
++            self.save_moe_placement()
++
+             # Retire the generator while the cache tensors are still there:
+             # closing it persists what is only in VRAM to the disk cache, and
+             # releases the host tiers through the tensor-parallel ranks

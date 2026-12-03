@@ -1,0 +1,346 @@
+diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
+index f0e030e8..af71f47e 100644
+--- a/exllamav3/generator/generator.py
++++ b/exllamav3/generator/generator.py
+@@ -442,10 +442,22 @@ class Generator:
+         if previous is not None:
+             previous.close()
+         self.pipeline = None
++        # Local patch: EXL3_PIPELINED_PREFILL=0 turns the pipeline off (A/B switch; tabby has no option for it)
++        if os.environ.get("EXL3_PIPELINED_PREFILL", "1") == "0":
++            pipelined_prefill = False
+         plan = PrefillPipeline.plan(self.model, cache, draft_model) if pipelined_prefill else None
+         if plan is not None:
+             on_idle = self.recurrent_cache.write_settled if self.recurrent_cache is not None else None
+             self.pipeline = PrefillPipeline(self.model, *plan, on_idle = on_idle)
++        if len({torch.device(m.device) for m, _, _ in getattr(self.model, "fwd_modules", None) or []
++                if m.device is not None and torch.device(m.device).type == "cuda"}) > 1:
++            if self.pipeline is not None:
++                route = " -> ".join(str(d) for d in self.pipeline.route)
++                print(f" -- Pipelined prefill: on, route {route}"
++                      f"{' (last stage: draft model)' if plan[1] is not None else ''}")
++            else:
++                print(f" -- Pipelined prefill: off "
++                      f"({'disabled' if not pipelined_prefill else 'this split cannot run pipelined'})")
+         self.model.pipeline = self.pipeline
+         if draft_model is not None:
+             draft_model.pipeline = self.pipeline
+diff --git a/exllamav3/model/model_ls.py b/exllamav3/model/model_ls.py
+index 2da69aa8..1505bfae 100644
+--- a/exllamav3/model/model_ls.py
++++ b/exllamav3/model/model_ls.py
+@@ -503,13 +503,18 @@ class Model_LSMixin(ABC):
+         return x
+ 
+ 
++    def begin_prefill_pass(self):
++        """Wake the CPU MoE workers for a pass; once per prefill chunk, before its first section"""
++        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
++            h.begin_pass()
++
++
+     def prefill_ls(
+         self,
+         x: torch.Tensor,
+         params: dict,
+     ):
+-        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
+-            h.begin_pass()
++        self.begin_prefill_pass()
+         self.run_section(x, params, 0, self.last_kv_end, True)
+         del params["prefill"]
+         return None
+@@ -520,8 +525,7 @@ class Model_LSMixin(ABC):
+         x: torch.Tensor,
+         params: dict,
+     ):
+-        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
+-            h.begin_pass()
++        self.begin_prefill_pass()
+         x = self.run_section(x, params, 0, len(self.fwd_modules), False)
+         params.pop("resid_defer", None)
+         pending = params.pop("resid_pending", None)
+diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
+index 65094531..d2409da6 100644
+--- a/exllamav3/model/moe_cpu_host.py
++++ b/exllamav3/model/moe_cpu_host.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
++import functools
+ import os
++import threading
+ import time
+ import multiprocessing
+ from multiprocessing import shared_memory
+@@ -22,6 +24,17 @@ from .model_tp_cuda import (
+ 
+ cleanupper = Cleanupper()
+ 
++
++def _serialized(method):
++    """Serialize the job- and staging-ring bookkeeping. One host serves every offloaded layer,
++    so with pipelined prefill the stage threads of different devices submit to the same ring;
++    the worker itself is asynchronous and still runs the jobs concurrently"""
++    @functools.wraps(method)
++    def wrapper(self, *args, **kwargs):
++        with self.lock:
++            return method(self, *args, **kwargs)
++    return wrapper
++
+ """
+ Persistent-worker handoff for CPU-offloaded MoE experts, following the native TP backend's
+ CPU-helper pattern: one spawned child process owns the expert weights and consumes a job ring in
+@@ -1012,6 +1025,7 @@ class MoeCpuHost:
+ 
+     def __init__(self, config):
+         self.config = config
++        self.lock = threading.RLock()
+         self.model_dir = config.directory
+         self.specs = []
+         self.by_key = {}
+@@ -1439,6 +1453,7 @@ class MoeCpuHost:
+             raise RuntimeError("CPU MoE worker timed out (abort flag set)")
+         self.v_pass_wake[0] += 1
+ 
++    @_serialized
+     def submit(self, layer_idx, y, selected_experts, routing_weights):
+         """
+         Enqueue the routed-expert computation for one offloaded layer onto the current CUDA
+@@ -1475,6 +1490,7 @@ class MoeCpuHost:
+                 self._collect_compute(jobs, out, rtmp, h)
+         return out
+ 
++    @_serialized
+     def submit_issue(self, layer_idx, y, selected_experts, routing_weights):
+         """
+         Two-phase submit for the per-layer expert split: stage this layer's inputs and publish
+@@ -1489,6 +1505,7 @@ class MoeCpuHost:
+             jobs, rtmp = self._issue_compute(layer_idx, y, selected_experts, routing_weights, spec, out, h)
+         return (jobs, rtmp, out, h, y.device)
+ 
++    @_serialized
+     def submit_collect(self, handle):
+         """Enqueue the deferred flag waits and readbacks; returns the (asynchronously
+         filled) output tensor. Never synchronizes the host."""
+@@ -1497,6 +1514,7 @@ class MoeCpuHost:
+             self._collect_compute(jobs, out, rtmp, h)
+         return out
+ 
++    @_serialized
+     def submit_issue_fused(self, layer_idx, y, selected_experts, routing_weights,
+                            split_map, split_hist, first_cpu):
+         """
+@@ -1545,6 +1563,7 @@ class MoeCpuHost:
+         self.slot_last_seq[slot_idx] = seq
+         return (seq, slot_idx, rows, h_, spec["ho"], dev, counts)
+ 
++    @_serialized
+     def submit_collect_fused(self, handle, final_2d):
+         """Fold the worker's partial into final_2d (rows, h) in place, straight from the
+         pinned slot, or, for a job the issue kernel recorded as empty, do nothing (no
+@@ -2616,3 +2635,12 @@ class MoeCpuHost:
+             self.shm = None
+         self.started = False
+         self.by_key = {}
++
++
++# Pipelined prefill: the prefill entry points take the host lock too. Wrapped here, not with
++# decorators, so that this patch doesn't touch the lines the local prefill patch adds
++# (prefill_prepare, submit_prefill's `pre`), which keeps both patches independently checkable
++for _name in ("submit_prefill", "prefill_prepare"):
++    if hasattr(MoeCpuHost, _name):
++        setattr(MoeCpuHost, _name, _serialized(getattr(MoeCpuHost, _name)))
++del _name
+diff --git a/exllamav3/model/prefill_pipeline.py b/exllamav3/model/prefill_pipeline.py
+index 6e9260ab..4f72e3f5 100644
+--- a/exllamav3/model/prefill_pipeline.py
++++ b/exllamav3/model/prefill_pipeline.py
+@@ -60,15 +60,22 @@ class PrefillPipeline:
+         target's stages), or None if the split can't run this way.
+         """
+         modules = getattr(model, "fwd_modules", None)
+-        if not modules or model.loaded_tp or getattr(model.config, "moe_cpu_hosts", None):
++        if not modules or model.loaded_tp:
+             return None
+         stages = []
+         for i, (module, _, _) in enumerate(modules):
+             device = torch.device(module.device)
+             if device.type != "cuda":
+                 continue
+-            # Parts of a layer on another device would run on the wrong device's thread
+-            if any(m.device is not None and torch.device(m.device) != device for m in module):
++            # Parts of a layer on another CUDA device would run on the wrong device's thread.
++            # Host-side parts (pinned linears, CPU-expert hosts) stay on this stage's thread:
++            # MoeCpuHost serializes its job ring and staging ring across the stage threads
++            if any(
++                m.device is not None
++                and torch.device(m.device) != device
++                and torch.device(m.device).type != "cpu"
++                for m in module
++            ):
+                 return None
+             if not stages or stages[-1][0] != device:
+                 if any(s[0] == device for s in stages):
+@@ -232,6 +239,11 @@ class PrefillPipeline:
+ 
+         def first():
+             try:
++                # Wake the CPU-expert workers for this pass: chunks arrive one per stage thread
++                # now, so prefill_ls() no longer runs to do it once per chunk
++                begin_pass = getattr(model, "begin_prefill_pass", None)
++                if begin_pass is not None:
++                    begin_pass()
+                 run["x"] = model.prepare_inputs(input_ids, params)
+                 for m in model._get_prefetch_layers:
+                     m.prefetch(run["x"], params)
+diff --git a/exllamav3/modules/row_table.py b/exllamav3/modules/row_table.py
+index e8a72f8b..15d79db2 100644
+--- a/exllamav3/modules/row_table.py
++++ b/exllamav3/modules/row_table.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ import os
++import threading
+ from concurrent.futures import ThreadPoolExecutor
+ import torch
+ from ..loader.safetensors import DiskTensorHandle
+@@ -21,6 +22,12 @@ thread (prefetch()). Each queued prefetch owns one staging set; lookup() takes t
+ staged ids equal the ones it was given and stages inline otherwise, so a prefetch for the wrong
+ ids can only cost time. A set's CUDA event marks the last lookup's uploads from it; the next
+ writer waits on it before reusing the buffers.
++
++Local patch (pipelined prefill with CPU experts): prefetch() and lookup() can be called from
++different threads, the generator's (n-gram lookahead) and a prefill stage's. The queue of
++prefetches, the staging sets' `held` flags and the stats are guarded by one lock, so a lookup
++claims its set atomically and no prefetch can retire it or stage into it meanwhile. The
++gather, the upload and the decode run outside the lock, on a set the caller holds.
+ """
+ 
+ PREFETCH_ENABLED = os.environ.get("EXL3_NGRAM_PREFETCH", "1") != "0"   # debug/A-B switch
+@@ -69,6 +76,7 @@ class RowTable:
+         self._locked = []           # mlock()ed (address, size) ranges of the stores
+         self._pins = []             # pinned staging sets (see _PinSet)
+         self._pending = []          # queued prefetches, oldest first: {"ids", "pin", "future"}
++        self._lock = threading.RLock()  # guards _pending, _pins, held flags, _executor, stats
+         self._executor = None
+         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
+         self.hinted = False         # the owner announces rows ahead of their lookup (advise())
+@@ -161,7 +169,8 @@ class RowTable:
+             unlock_host_ranges(self._locked)
+             self._locked = []
+         self.stores = None
+-        self._pins = []
++        with self._lock:
++            self._pins = []
+ 
+     def export(self, stc) -> dict:
+         """
+@@ -222,11 +231,12 @@ class RowTable:
+                              os.POSIX_FADV_WILLNEED)
+ 
+     def drain_prefetch(self):
+-        for e in list(self._pending):
+-            self._retire(e)
+-        if self._executor is not None:
+-            self._executor.shutdown(wait = True)
+-            self._executor = None
++        with self._lock:
++            for e in list(self._pending):
++                self._retire(e)
++            if self._executor is not None:
++                self._executor.shutdown(wait = True)
++                self._executor = None
+ 
+     def _forget(self, entry: dict):
+         # by identity: list.remove would compare the entries' id tensors
+@@ -243,7 +253,8 @@ class RowTable:
+         entry["pin"].held = False
+ 
+     def _acquire_pin(self, n: int) -> _PinSet:
+-        """A staging set not held by a queued prefetch, grown to n rows."""
++        """A staging set not held by a queued prefetch, grown to n rows. Caller holds _lock
++        (_forget, _retire and _match likewise)."""
+         free = [p for p in self._pins if not p.held]
+         if not free and len(self._pins) < MAX_PIN_SETS:
+             free = [_PinSet()]
+@@ -323,19 +334,20 @@ class RowTable:
+         if not PREFETCH_ENABLED or self.stores is None:
+             return
+         ids = ids.to("cpu", torch.int64).contiguous().clone()
+-        if self._match(ids) is not None:
+-            return
+-        if self.on_disk:
+-            for h in self.stores:
+-                h._ensure_open()    # lazy open isn't thread-safe; do it here, not on the worker
+-        pin = self._acquire_pin(n)
+-        if self._executor is None:
+-            self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
+-        self._pending.append({
+-            "ids": ids,
+-            "pin": pin,
+-            "future": self._executor.submit(self._stage, ids, pin, resolve),
+-        })
++        with self._lock:
++            if self._match(ids) is not None:
++                return
++            if self.on_disk:
++                for h in self.stores:
++                    h._ensure_open()    # lazy open isn't thread-safe; do it here, not on the worker
++            pin = self._acquire_pin(n)
++            if self._executor is None:
++                self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
++            self._pending.append({
++                "ids": ids,
++                "pin": pin,
++                "future": self._executor.submit(self._stage, ids, pin, resolve),
++            })
+ 
+     def lookup(
+         self,
+@@ -357,14 +369,20 @@ class RowTable:
+             decode loop), so the uploads need no event to guard the staging set
+         Returns the (n, dim) decoded rows on the device.
+         """
+-        entry = self._match(ids)
+-        if entry is not None:
+-            self._forget(entry)
+-            self.prefetch_stats["hit"] += 1
+-            pin = entry["pin"]
+-        else:
+-            self.prefetch_stats["miss"] += 1
+-            pin = self._acquire_pin(n)
++        # Claim the staging set under the lock: matched and taken off the queue in one step, so
++        # no other thread's prefetch can retire it in between (and then stage into it)
++        with self._lock:
++            entry = self._match(ids)
++            if entry is not None:
++                self._forget(entry)
++                self.prefetch_stats["hit"] += 1
++                pin = entry["pin"]
++            else:
++                self.prefetch_stats["miss"] += 1
++                pin = self._acquire_pin(n)
++                if self.on_disk:
++                    for h in self.stores:
++                        h._ensure_open()    # (the inline gather below runs outside the lock)
+         try:
+             U, in_order = entry["future"].result() if entry is not None else self._stage(ids, pin, resolve)
+             out = decode(pin.packed[:U].to(device, non_blocking = True), pin, U)
+@@ -379,10 +397,12 @@ class RowTable:
+         except BaseException:
+             # a failed gather, upload or decode must not keep its staging set; an interrupted wait
+             # leaves the set with its prefetch, whose worker may still be writing it
+-            if entry is not None and not entry["future"].done():
+-                self._pending.append(entry)
+-            else:
+-                pin.held = False
++            with self._lock:
++                if entry is not None and not entry["future"].done():
++                    self._pending.append(entry)
++                else:
++                    pin.held = False
+             raise
+-        pin.held = False
++        with self._lock:
++            pin.held = False
+         return out

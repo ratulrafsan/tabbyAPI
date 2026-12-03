@@ -1,0 +1,979 @@
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 4ee49c6a..157a428d 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -30,6 +30,7 @@
+ #include "quant/frac.cuh"
+ #include "cpu/moe_mul1.h"
+ #include "cpu/moe_handoff.h"
++#include "cpu/moe_lookahead.cuh"
+ #include "quant/exl3_kernel_map.cuh"
+ #include "quant/util.cuh"
+ #include "quant/exl3_devctx.cuh"
+@@ -208,6 +209,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+           py::arg("group") = 0, py::arg("planar") = 0);
+     m.def("exl3_moe_cpu_set_memops", &exl3_moe_cpu_set_memops, "exl3_moe_cpu_set_memops");
++    m.def("moe_la_step", &moe_la_step, "moe_la_step");
++    m.def("moe_la_host_ops", &moe_la_host_ops, "moe_la_host_ops");
+     m.def("exl3_moe_cpu_set_prof", &exl3_moe_cpu_set_prof, "exl3_moe_cpu_set_prof");
+     m.def("exl3_moe_cpu_pool_stress", &exl3_moe_cpu_pool_stress, "exl3_moe_cpu_pool_stress");
+     m.def("exl3_moe_cpu_core_order", &exl3_moe_cpu_core_order, "exl3_moe_cpu_core_order");
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_lookahead.cu b/exllamav3/exllamav3_ext/cpu/moe_lookahead.cu
+new file mode 100644
+index 00000000..6ad4f8b2
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/cpu/moe_lookahead.cu
+@@ -0,0 +1,457 @@
++#include "moe_lookahead.cuh"
++#include <c10/cuda/CUDAGuard.h>
++#include <ATen/cuda/CUDAContext.h>
++#include <cuda.h>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++#include "../util.h"
++#include "../util.cuh"
++
++// Local patch: expert lookahead for the CPU expert split.
++//
++// The next split layer's router, applied to this layer's router input, names most of the experts the next
++// layer is about to pick (measured on Qwen3.8-Flash-Next: 59% of its CPU-resident picks, 67% of all). The
++// experts it names that are still CPU-resident are copied into free GPU slots while this layer computes, so
++// the next layer finds them in VRAM. They stay resident; the host's promote step demotes cold residents to
++// refill the free slots.
++//
++// Everything runs on the GPU in stream order, with no host thread in the loop:
++//   compute stream   select: reads the placement map, the in-flight set and the free-slot pool (all device
++//                    memory, only ever written in compute-stream order, except the map flips below)
++//   side stream      upload: a kernel reads the experts straight from the pinned arena (mapped host memory,
++//                    PCIe bandwidth), restores native trellis order into the GPU slot, copies the aux tensors
++//                    commit: flips the map entries and logs the transfers to pinned host memory
++// A flip can land at any point relative to the compute stream. Both placements are valid across it: the GPU
++// slot was free (nothing mapped to it) until the flip, and the worker slot keeps the expert until the host
++// has seen the log entry and reuses the slot for a demotion, which it orders behind the compute stream.
++
++#define LA_THREADS 128
++
++struct LaGeom
++{
++    int nproj;
++    int off_b[3];
++    int tiles_k[3];
++    int tiles_n[3];
++    int tile_b[3];
++    int group[3];
++    int planar[3];
++    int aux_b[3][3];
++    int blk0[4];        // first block of each projection; blk0[nproj] = first aux block
++};
++
++__global__ void moe_la_select_kernel
++(
++    const int64_t* __restrict__ pred,
++    const int rows,
++    const int k,
++    const int64_t* __restrict__ map,
++    const int first,
++    uint8_t* __restrict__ inflight,
++    int32_t* __restrict__ pool,
++    int32_t* __restrict__ pool_n,
++    int32_t* __restrict__ plan,
++    int32_t* __restrict__ plan_n,
++    const int32_t* req,
++    int32_t* __restrict__ req_seen,
++    const int cap_pred,
++    const int cap_req,
++    const int num_experts
++)
++{
++    int n = 0;
++    int pn = *pool_n;
++
++    // Predictions, best rank first across the rows
++    for (int j = 0; j < k && n < cap_pred && pn > 0; ++j)
++    {
++        for (int row = 0; row < rows && n < cap_pred && pn > 0; ++row)
++        {
++            const int64_t r = pred[row * k + j];
++            if (r < 0 || r >= num_experts) continue;
++            const int64_t p = map[r];
++            if (p < first) continue;
++            const int c = (int) (p - first);
++            if (inflight[c]) continue;
++            const int g = pool[--pn];
++            inflight[c] = 1;
++            plan[3 * n] = (int32_t) r; plan[3 * n + 1] = c; plan[3 * n + 2] = g;
++            n++;
++        }
++    }
++
++    // Host requests (misses of earlier steps): [seq, count, ids...], seq written last by the host
++    const volatile int32_t* vr = req;
++    const int32_t seq = vr[0];
++    if (seq != *req_seen)
++    {
++        const int cnt = vr[1];
++        int taken = 0;
++        for (int j = 0; j < cnt && taken < cap_req && pn > 0; ++j)
++        {
++            const int32_t r = vr[2 + j];
++            if (r < 0 || r >= num_experts) continue;
++            const int64_t p = map[r];
++            if (p < first) continue;
++            const int c = (int) (p - first);
++            if (inflight[c]) continue;
++            const int g = pool[--pn];
++            inflight[c] = 1;
++            plan[3 * n] = r; plan[3 * n + 1] = c; plan[3 * n + 2] = g;
++            n++; taken++;
++        }
++        *req_seen = seq;
++    }
++
++    *pool_n = pn;
++    *plan_n = n;
++}
++
++// Same restore as moe_unswizzle_kernel (moe_unswizzle.cu, runtime-layout path) for one expert, with the
++// source and destination taken from the pointer tables by the planned (worker slot, GPU slot)
++__global__ __launch_bounds__(LA_THREADS)
++void moe_la_upload_kernel
++(
++    const int32_t* __restrict__ plan,
++    const int32_t* __restrict__ plan_n,
++    const int64_t* __restrict__ tab_cpu,
++    const int64_t* __restrict__ tab_gpu,
++    const LaGeom geo
++)
++{
++    const int e = blockIdx.y;
++    if (e >= *plan_n) return;
++    const int c = plan[3 * e + 1];
++    const int g = plan[3 * e + 2];
++    const int64_t* tc = tab_cpu + (size_t) c * MOE_LA_CPU_COLS;
++    const int64_t* tg = tab_gpu + (size_t) g * MOE_LA_GPU_COLS;
++
++    // Each block walks the runs blockIdx.x, blockIdx.x + gridDim.x, ...: the grid is one block per 8-tile
++    // run by default (as in moe_unswizzle_kernel), or upload_blocks blocks per expert. Fewer blocks only
++    // made the upload slower in testing; they did not shorten the compute stream's stall
++    for (int b = blockIdx.x; b < geo.blk0[geo.nproj] + geo.nproj; b += gridDim.x)
++    {
++
++    if (b >= geo.blk0[geo.nproj])
++    {
++        // Aux tensors of one projection (fp16 suh, svh, bias)
++        const int p = b - geo.blk0[geo.nproj];
++        for (int a = 0; a < 3; ++a)
++        {
++            const uint16_t* s = reinterpret_cast<const uint16_t*>(tc[1 + 3 * p + a]);
++            uint16_t* d = reinterpret_cast<uint16_t*>(tg[3 + 3 * p + a]);
++            if (!s || !d) continue;
++            const int cnt = geo.aux_b[p][a] / 2;
++            for (int i = threadIdx.x; i < cnt; i += LA_THREADS)
++                d[i] = s[i];
++        }
++        continue;
++    }
++
++    int p = 0;
++    while (p + 1 < geo.nproj && b >= geo.blk0[p + 1]) p++;
++    const int lb = b - geo.blk0[p];
++    const int tiles_k = geo.tiles_k[p];
++    const int tiles_n = geo.tiles_n[p];
++    const int tile_b = geo.tile_b[p];
++    const int group = geo.group[p];
++    const int planar = geo.planar[p];
++    const uint8_t* src = reinterpret_cast<const uint8_t*>(tc[0]) + geo.off_b[p];
++    uint8_t* dst = reinterpret_cast<uint8_t*>(tg[p]);
++
++    const int runs = tiles_n / 8;
++    const int kt = lb / runs;
++    const int r = lb % runs;                    // native 8-tile run index
++    const size_t run_off = ((size_t) kt * tiles_n + (size_t) r * 8) * tile_b;
++    const size_t run_b = (size_t) 8 * tile_b;
++    uint4* d = reinterpret_cast<uint4*>(dst + run_off);
++    if (!group)
++    {
++        const uint4* s = reinterpret_cast<const uint4*>(src + run_off);
++        for (int i = threadIdx.x; i < (int) (run_b / 16); i += LA_THREADS)
++            d[i] = s[i];
++        continue;
++    }
++    const size_t sub_b = (size_t) group * tile_b;
++    for (int s = 0; s < 8 / group; ++s)
++    {
++        const size_t sub_src = ((size_t) (r * (8 / group) + s) * tiles_k + kt) * sub_b;
++        uint4* sd = d + (size_t) s * (sub_b / 16);
++        if (!planar)
++        {
++            const uint4* ss = reinterpret_cast<const uint4*>(src + sub_src);
++            for (int i = threadIdx.x; i < (int) (sub_b / 16); i += LA_THREADS)
++                sd[i] = ss[i];
++            continue;
++        }
++        if (tile_b % 32)
++        {
++            // Fractional planar inverse (see moe_unswizzle_kernel)
++            const int q = tile_b / 16;
++            const int wd = tile_b / 4;
++            const uint32_t* ss = reinterpret_cast<const uint32_t*>(src + sub_src);
++            uint32_t* dd = reinterpret_cast<uint32_t*>(sd);
++            for (int i = threadIdx.x; i < (int) (sub_b / 4); i += LA_THREADS)
++            {
++                const int w = i % wd;
++                const int tile0 = i - w;
++                const int hl = 2 * w + 1, hh = 2 * w;
++                const int pl = 8 * (hl % q) + hl / q;
++                const int ph = 8 * (hh % q) + hh / q;
++                const uint32_t a = ss[tile0 + (pl >> 1)];
++                const uint32_t bb = ss[tile0 + (ph >> 1)];
++                const int sel = ((pl & 1) ? 0x0032 : 0x0010) | ((ph & 1) ? 0x7600 : 0x5400);
++                dd[i] = __byte_perm(a, bb, sel);
++            }
++            continue;
++        }
++        // Planar inverse: native dword w of a tile is stored at 8 * (w % bits) + w / bits
++        const int bits = tile_b / 32;
++        const int wd = tile_b / 4;
++        const uint32_t* ss = reinterpret_cast<const uint32_t*>(src + sub_src);
++        uint32_t* dd = reinterpret_cast<uint32_t*>(sd);
++        for (int i = threadIdx.x; i < (int) (sub_b / 4); i += LA_THREADS)
++        {
++            const int w = i % wd;
++            dd[i] = ss[(i - w) + 8 * (w % bits) + w / bits];
++        }
++    }
++
++    }   // runs of this block
++}
++
++__global__ void moe_la_commit_kernel
++(
++    const int32_t* __restrict__ plan,
++    const int32_t* __restrict__ plan_n,
++    int64_t* map,
++    int32_t* log,
++    int32_t* __restrict__ log_n,
++    uint32_t* done,
++    const int layer,
++    const int log_cap
++)
++{
++    const int n = *plan_n;
++    if (n <= 0) return;
++    const int ln = *log_n;
++    volatile int32_t* vl = log;
++    for (int i = 0; i < n; ++i)
++    {
++        const int32_t r = plan[3 * i], c = plan[3 * i + 1], g = plan[3 * i + 2];
++        map[r] = (int64_t) g;
++        const int e = (int) ((unsigned) (ln + i) % (unsigned) log_cap);
++        vl[4 * e] = layer; vl[4 * e + 1] = r; vl[4 * e + 2] = c; vl[4 * e + 3] = g;
++    }
++    *log_n = ln + n;
++    __threadfence_system();
++    volatile uint32_t* vd = done;
++    *vd = (uint32_t) (ln + n);
++    __threadfence_system();
++}
++
++__global__ void moe_la_host_ops_kernel
++(
++    const int32_t* ops,
++    const int n,
++    int64_t* map,
++    const int first,
++    uint8_t* __restrict__ inflight,
++    int32_t* __restrict__ pool,
++    int32_t* __restrict__ pool_n,
++    const int pool_cap
++)
++{
++    const volatile int32_t* vo = ops;
++    int pn = *pool_n;
++    for (int i = 0; i < n; ++i)
++    {
++        const int32_t kind = vo[4 * i], r = vo[4 * i + 1], c = vo[4 * i + 2], g = vo[4 * i + 3];
++        if (kind == 1)
++        {
++            map[r] = (int64_t) first + c;
++            inflight[c] = 0;
++        }
++        if (pn < pool_cap) pool[pn++] = g;
++    }
++    *pool_n = pn;
++}
++
++namespace {
++
++// Per layer, the event behind the layer's last commit: a new step must not reuse the plan buffer before it
++std::mutex g_la_mutex;
++std::unordered_map<int64_t, cudaEvent_t> g_la_commit_ev;
++std::unordered_map<int64_t, cudaEvent_t> g_la_select_ev;
++
++cudaEvent_t la_event(std::unordered_map<int64_t, cudaEvent_t>& m, int64_t key, bool* created)
++{
++    auto it = m.find(key);
++    if (it != m.end()) { *created = false; return it->second; }
++    cudaEvent_t ev;
++    cuda_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
++    m[key] = ev;
++    *created = true;
++    return ev;
++}
++
++} // namespace
++
++bool moe_la_step
++(
++    int64_t layer,
++    const c10::optional<at::Tensor>& pred,
++    at::Tensor map,
++    int64_t first,
++    at::Tensor inflight,
++    at::Tensor pool,
++    at::Tensor pool_n,
++    at::Tensor plan,
++    at::Tensor plan_n,
++    int64_t req_ptr,
++    at::Tensor req_seen,
++    int64_t cap_pred,
++    int64_t cap_req,
++    const at::Tensor& tab_cpu,
++    const at::Tensor& tab_gpu,
++    const std::vector<int64_t>& geom,
++    int64_t log_ptr,
++    int64_t log_cap,
++    at::Tensor log_n,
++    int64_t done_ptr,
++    int64_t side_stream,
++    int64_t upload_blocks
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(map.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    cudaStream_t side = reinterpret_cast<cudaStream_t>(side_stream);
++    TORCH_CHECK_DTYPE(map, kLong);
++    TORCH_CHECK_DTYPE(inflight, kByte);
++    TORCH_CHECK_DTYPE(pool, kInt);
++    TORCH_CHECK_DTYPE(pool_n, kInt);
++    TORCH_CHECK_DTYPE(plan, kInt);
++    TORCH_CHECK_DTYPE(plan_n, kInt);
++    TORCH_CHECK_DTYPE(req_seen, kInt);
++    TORCH_CHECK_DTYPE(log_n, kInt);
++    TORCH_CHECK_DTYPE(tab_cpu, kLong);
++    TORCH_CHECK_DTYPE(tab_gpu, kLong);
++    TORCH_CHECK_DTYPE_OPT(pred, kLong);
++    TORCH_CHECK(tab_cpu.dim() == 2 && tab_cpu.size(1) == MOE_LA_CPU_COLS && tab_cpu.is_contiguous(), "moe_la_step: bad tab_cpu");
++    TORCH_CHECK(tab_gpu.dim() == 2 && tab_gpu.size(1) == MOE_LA_GPU_COLS && tab_gpu.is_contiguous(), "moe_la_step: bad tab_gpu");
++    const int nproj = (int) (geom.size() / MOE_LA_GEOM_COLS);
++    TORCH_CHECK(nproj >= 1 && nproj <= 3 && geom.size() == (size_t) nproj * MOE_LA_GEOM_COLS, "moe_la_step: bad geometry");
++    const int cap = (int) (plan.numel() / MOE_LA_PLAN_COLS);
++    TORCH_CHECK(cap_pred >= 0 && cap_req >= 0 && cap_pred + cap_req <= cap && cap >= 1, "moe_la_step: caps exceed the plan buffer");
++    int rows = 0, k = 0;
++    if (pred.has_value() && cap_pred > 0)
++    {
++        TORCH_CHECK(pred.value().dim() == 2 && pred.value().is_contiguous(), "moe_la_step: pred must be contiguous [rows, k]");
++        rows = (int) pred.value().size(0);
++        k = (int) pred.value().size(1);
++    }
++
++    LaGeom geo;
++    memset(&geo, 0, sizeof(geo));
++    geo.nproj = nproj;
++    int blk = 0;
++    for (int p = 0; p < nproj; ++p)
++    {
++        const int64_t* gp = geom.data() + (size_t) p * MOE_LA_GEOM_COLS;
++        geo.off_b[p] = (int) gp[0];
++        geo.tiles_k[p] = (int) gp[1];
++        geo.tiles_n[p] = (int) gp[2];
++        geo.tile_b[p] = (int) gp[3];
++        geo.group[p] = (int) gp[4];
++        geo.planar[p] = (int) gp[5];
++        geo.aux_b[p][0] = (int) gp[6];
++        geo.aux_b[p][1] = (int) gp[7];
++        geo.aux_b[p][2] = (int) gp[8];
++        TORCH_CHECK(geo.tiles_n[p] % 8 == 0 && geo.tiles_k[p] > 0, "moe_la_step: tiles_n must be a multiple of 8");
++        TORCH_CHECK(geo.group[p] == 0 || geo.group[p] == 2 || geo.group[p] == 8, "moe_la_step: group must be 0, 2 or 8");
++        TORCH_CHECK(geo.off_b[p] % 16 == 0 && geo.tile_b[p] % 16 == 0, "moe_la_step: offsets must be 16-byte aligned");
++        TORCH_CHECK(!geo.planar[p] || geo.group[p], "moe_la_step: planar requires a packed projection");
++        TORCH_CHECK(!geo.planar[p] || geo.tile_b[p] % 32 == 0 || geo.group[p] == 2, "moe_la_step: fractional planar layout requires group 2");
++        geo.blk0[p] = blk;
++        blk += geo.tiles_k[p] * (geo.tiles_n[p] / 8);
++    }
++    geo.blk0[nproj] = blk;
++    const int blocks_x = blk + nproj;
++
++    cudaEvent_t ev_select, ev_commit;
++    {
++        std::lock_guard<std::mutex> lock(g_la_mutex);
++        const int64_t key = (int64_t) map.get_device() * 100000 + layer;
++        bool created;
++        ev_commit = la_event(g_la_commit_ev, key, &created);
++        // The previous step of this layer still owns the plan buffer: skip this one
++        if (!created && cudaEventQuery(ev_commit) != cudaSuccess)
++        {
++            cudaGetLastError();
++            return false;
++        }
++        ev_select = la_event(g_la_select_ev, key, &created);
++    }
++
++    moe_la_select_kernel<<<1, 1, 0, stream>>>
++    (
++        rows ? (const int64_t*) pred.value().data_ptr() : nullptr, rows, k,
++        (const int64_t*) map.data_ptr(), (int) first,
++        (uint8_t*) inflight.data_ptr(),
++        (int32_t*) pool.data_ptr(), (int32_t*) pool_n.data_ptr(),
++        (int32_t*) plan.data_ptr(), (int32_t*) plan_n.data_ptr(),
++        reinterpret_cast<const int32_t*>(req_ptr), (int32_t*) req_seen.data_ptr(),
++        (int) cap_pred, (int) cap_req, (int) map.numel()
++    );
++    cuda_check(cudaPeekAtLastError());
++    cuda_check(cudaEventRecord(ev_select, stream));
++
++    cuda_check(cudaStreamWaitEvent(side, ev_select, 0));
++    const int bx = upload_blocks > 0 && upload_blocks < blocks_x ? (int) upload_blocks : blocks_x;
++    dim3 grid((unsigned) bx, (unsigned) cap);
++    moe_la_upload_kernel<<<grid, LA_THREADS, 0, side>>>
++    (
++        (const int32_t*) plan.data_ptr(), (const int32_t*) plan_n.data_ptr(),
++        (const int64_t*) tab_cpu.data_ptr(), (const int64_t*) tab_gpu.data_ptr(), geo
++    );
++    cuda_check(cudaPeekAtLastError());
++    moe_la_commit_kernel<<<1, 1, 0, side>>>
++    (
++        (const int32_t*) plan.data_ptr(), (const int32_t*) plan_n.data_ptr(),
++        (int64_t*) map.data_ptr(),
++        reinterpret_cast<int32_t*>(log_ptr), (int32_t*) log_n.data_ptr(),
++        reinterpret_cast<uint32_t*>(done_ptr), (int) layer, (int) log_cap
++    );
++    cuda_check(cudaPeekAtLastError());
++    cuda_check(cudaEventRecord(ev_commit, side));
++    return true;
++}
++
++void moe_la_host_ops
++(
++    int64_t ops_ptr,
++    int64_t n,
++    at::Tensor map,
++    int64_t first,
++    at::Tensor inflight,
++    at::Tensor pool,
++    at::Tensor pool_n
++)
++{
++    if (n <= 0) return;
++    const at::cuda::OptionalCUDAGuard device_guard(map.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++    TORCH_CHECK_DTYPE(map, kLong);
++    TORCH_CHECK_DTYPE(inflight, kByte);
++    TORCH_CHECK_DTYPE(pool, kInt);
++    TORCH_CHECK_DTYPE(pool_n, kInt);
++    moe_la_host_ops_kernel<<<1, 1, 0, stream>>>
++    (
++        reinterpret_cast<const int32_t*>(ops_ptr), (int) n,
++        (int64_t*) map.data_ptr(), (int) first,
++        (uint8_t*) inflight.data_ptr(),
++        (int32_t*) pool.data_ptr(), (int32_t*) pool_n.data_ptr(), (int) pool.numel()
++    );
++    cuda_check(cudaPeekAtLastError());
++}
+diff --git a/exllamav3/exllamav3_ext/cpu/moe_lookahead.cuh b/exllamav3/exllamav3_ext/cpu/moe_lookahead.cuh
+new file mode 100644
+index 00000000..c870fb1a
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/cpu/moe_lookahead.cuh
+@@ -0,0 +1,64 @@
++#pragma once
++
++#include <ATen/Tensor.h>
++#include <c10/util/Optional.h>
++#include <cstdint>
++#include <vector>
++
++// Local patch: expert lookahead for the CPU expert split (see moe_lookahead.cu).
++
++// Columns of the per-layer pointer tables
++#define MOE_LA_CPU_COLS 10      // arena block (device alias), then (suh, svh, bias) per projection
++#define MOE_LA_GPU_COLS 12      // trellis per projection, then (suh, svh, bias) per projection
++#define MOE_LA_GEOM_COLS 9      // per projection: off_b, tiles_k, tiles_n, tile_b, group, planar, suh_b, svh_b, bias_b
++#define MOE_LA_PLAN_COLS 3      // router id, worker slot, GPU slot
++#define MOE_LA_LOG_COLS 4       // layer, router id, worker slot, GPU slot
++
++// One layer's lookahead step, all enqueued without a host wait. On the current (compute) stream: pick up to
++// cap_pred predicted experts (pred: [rows, k] router ids, rank-major) and up to cap_req host-requested ones
++// that are still CPU-resident and not in flight, give each a free GPU slot and mark its worker slot in flight.
++// On `side_stream`, behind an event at that point: copy each planned expert from the pinned arena into its GPU
++// slot (restoring native trellis order), then point the placement map at the slot and append
++// (layer, router id, worker slot, GPU slot) to the pinned completion log.
++// Returns false without enqueueing anything when this layer's previous step is still in flight on the side
++// stream (its plan buffer is still in use).
++bool moe_la_step
++(
++    int64_t layer,
++    const c10::optional<at::Tensor>& pred,   // long [rows, k] on the layer's device, or None
++    at::Tensor map,                          // long [experts]: router id -> physical slot
++    int64_t first,                           // physical ids >= first are worker slots
++    at::Tensor inflight,                     // uint8 [worker slots]
++    at::Tensor pool,                         // int32 [capacity]: free GPU slots (stack)
++    at::Tensor pool_n,                       // int32 [1]
++    at::Tensor plan,                         // int32 [cap, 3]
++    at::Tensor plan_n,                       // int32 [1]
++    int64_t req_ptr,                         // device alias of pinned int32 [seq, count, ids...]
++    at::Tensor req_seen,                     // int32 [1]: last request seq consumed
++    int64_t cap_pred,
++    int64_t cap_req,
++    const at::Tensor& tab_cpu,               // int64 [worker slots, MOE_LA_CPU_COLS]
++    const at::Tensor& tab_gpu,               // int64 [GPU slots, MOE_LA_GPU_COLS]
++    const std::vector<int64_t>& geom,        // [projections * MOE_LA_GEOM_COLS]
++    int64_t log_ptr,                         // device alias of pinned int32 [log_cap, MOE_LA_LOG_COLS]
++    int64_t log_cap,
++    at::Tensor log_n,                        // int32 [1] on the device: entries written so far
++    int64_t done_ptr,                        // device alias of a pinned uint32: entries visible to the host
++    int64_t side_stream,                     // cudaStream_t of the upload stream
++    int64_t upload_blocks                    // blocks per expert in the upload kernel (0: one per 8-tile run)
++);
++
++// Host bookkeeping applied in compute-stream order: ops is a device alias of pinned int32 [n, 4] rows of
++// (kind, router id, worker slot, GPU slot). kind 0: the GPU slot is free (push to the pool). kind 1: a
++// demotion landed: the router id maps to the worker slot again, the worker slot leaves the in-flight set and
++// the GPU slot is free.
++void moe_la_host_ops
++(
++    int64_t ops_ptr,
++    int64_t n,
++    at::Tensor map,
++    int64_t first,
++    at::Tensor inflight,
++    at::Tensor pool,
++    at::Tensor pool_n
++);
+diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
+index d2409da6..49dc9871 100644
+--- a/exllamav3/model/moe_cpu_host.py
++++ b/exllamav3/model/moe_cpu_host.py
+@@ -1206,7 +1206,12 @@ class MoeCpuHost:
+             # frombuffer rejects a buffer shorter than the advertised chunk
+             view = torch.frombuffer(m.buf if name is not None else m, dtype = torch.int16,
+                                     count = size // 2)
+-            cuda_host_register(view.data_ptr(), size, flags = CUDA_HOST_REGISTER_PORTABLE)
++            # Local patch: the expert lookahead's upload kernel reads the arena directly, which needs
++            # the device mapping (EXL3_MOE_CPU_LOOKAHEAD, see modules/moe_lookahead.py)
++            flags = CUDA_HOST_REGISTER_PORTABLE
++            if int(os.environ.get("EXL3_MOE_CPU_LOOKAHEAD", 0)) > 0:
++                flags |= CUDA_HOST_REGISTER_MAPPED
++            cuda_host_register(view.data_ptr(), size, flags = flags)
+         except Exception as e:
+             view = None   # no tensor over an unmapped region may survive in the traceback's frame
+             m.close()
+diff --git a/exllamav3/modules/block_sparse_mlp_cpu.py b/exllamav3/modules/block_sparse_mlp_cpu.py
+index 5c7a846f..6df70a9e 100644
+--- a/exllamav3/modules/block_sparse_mlp_cpu.py
++++ b/exllamav3/modules/block_sparse_mlp_cpu.py
+@@ -244,6 +244,20 @@ class _PromoteState:
+         for m in self.modules:
+             m._split_snap = None          # the per-module snapshot is superseded by the shared one
+ 
++        # Local patch: expert lookahead (modules/moe_lookahead.py). With it, promotions run in GPU kernels
++        # and this state only requests them, reads their completion log and issues the demotions
++        self.la = None
++        from . import moe_lookahead
++        if moe_lookahead.LOOKAHEAD > 0:
++            try:
++                self.la = moe_lookahead.Lookahead(self, _split_slot_linears)
++                n_pred = sum(1 for st in self.la.states if st.has_predictor)
++                print(f" -- Expert lookahead: on, {moe_lookahead.LOOKAHEAD} per layer per step, "
++                      f"{n_pred} of {len(self.modules)} split layers predicted", flush = True)
++            except RuntimeError as err:
++                self.la = None
++                print(f" !! Expert lookahead: off ({err})", flush = True)
++
+ 
+ def _split_promote_step(ip, modules, rows):
+     """One decode step of promote-on-miss for every split module (called from the first module's
+@@ -267,7 +281,18 @@ def _split_promote_step(ip, modules, rows):
+         ps = ip.moe_cpu_promote_state = _PromoteState(modules)
+     verify = os.environ.get("EXL3_MOE_CPU_PROMOTE_VERIFY")
+     debug = os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG")
++    la = ps.la
+     # (1) landed transfers
++    if la is not None:
++        # Lookahead: uploads the GPU committed since the last step (the map already points at their slots)
++        for i, r, c, g in la.drain_log():
++            m = ps.modules[i]
++            m._split_mp[r] = g
++            ps.mp[i, r] = g
++            m._split_free_cpu.append(c)
++            m._split_promo_n += 1
++            if verify:
++                _split_promote_verify(m, dict(kind = "p", r = r, gpu = g, cpu = c))
+     for i, m in enumerate(ps.modules):
+         if not m._split_pending:
+             continue
+@@ -283,8 +308,17 @@ def _split_promote_step(ip, modules, rows):
+                 m._split_promo_n += 1
+             else:
+                 m._split_mp[r] = m.cpu_split_first + t["cpu"]
+-                m._split_free_gpu.append(t["gpu"])
+                 m._split_demo_n += 1
++                if la is not None:
++                    # The map flip, the worker slot's in-flight flag and the freed GPU slot go to the
++                    # device in one compute-stream op (flush_ops below)
++                    la.pending_ops[i].append((1, r, t["cpu"], t["gpu"]))
++                    ps.mp[i, r] = m._split_mp[r]
++                    ps.busy[i, r] = False
++                    if verify:
++                        _split_promote_verify(m, t)
++                    continue
++                m._split_free_gpu.append(t["gpu"])
+             idx.append(r)
+             val.append(m._split_mp[r])
+             ps.busy[i, r] = False
+@@ -309,6 +343,9 @@ def _split_promote_step(ip, modules, rows):
+     have = bool(ps.snap_ev)
+     for ev in ps.snap_ev.values():
+         ev.synchronize()
++    if la is not None:
++        # Lookahead: the landed demotions' map flips and freed GPU slots, in compute-stream order
++        la.flush_ops()
+     if have:
+         cur = ps.snap_np.copy()
+         routed = cur > ps.prev
+@@ -341,6 +378,13 @@ def _split_promote_step(ip, modules, rows):
+                     break
+                 i, r = divmod(flat, ps.mp.shape[1])
+                 m = ps.modules[i]
++                if la is not None:
++                    # Lookahead: the select kernel of the layer's next step takes the request (it checks
++                    # the map, the in-flight set and the free slots itself)
++                    if i not in seen:
++                        la.request(i, r)
++                        seen.add(i)
++                    continue
+                 if i in seen or not m._split_free_gpu:
+                     continue
+                 host, first = m.cpu_host, m.cpu_split_first
+@@ -355,6 +399,8 @@ def _split_promote_step(ip, modules, rows):
+                 m._split_pending.append(dict(kind = "p", r = r, gpu = g, cpu = c, ev = ev))
+                 ps.busy[i, r] = True
+                 seen.add(i)
++        if la is not None:
++            la.flush_requests()
+         # (4) demotions into the worker slots promotions freed: the least-used unrouted residents
+         for i, m in enumerate(ps.modules):
+             k = len(m._split_free_cpu)
+@@ -388,8 +434,13 @@ def _split_promote_step(ip, modules, rows):
+             print(f" -- promote-on-miss: step {modules[0]._split_step_count}, {p} promotions, {d} demotions, {pend} in flight; "
+                   f"last {st['steps']} steps: {st['routed'] / st['steps']:.1f} routed/step, "
+                   f"{st['missed'] / st['steps']:.1f} on the CPU ({100 * (1 - st['missed'] / max(st['routed'], 1)):.1f}% hit), "
+-                  f"hook {1000 * st['ms'] / st['steps']:.2f} ms/step", flush = True)
++                  f"hook {1000 * st['ms'] / st['steps']:.2f} ms/step"
++                  + (f", lookahead {la.stats['uploads'] / st['steps']:.1f} uploads/step, "
++                     f"{la.stats['skipped'] / st['steps']:.1f} selects skipped/step" if la is not None else ""),
++                  flush = True)
+             st.update(routed = 0, missed = 0, steps = 0, ms = 0.0)
++            if la is not None:
++                la.stats.update(uploads = 0, skipped = 0)
+ 
+ 
+ def _split_slot_linears(m, g):
+@@ -714,6 +765,7 @@ class BlockSparseMLP_CPU:
+                 self._split_map = None
+                 self._split_hist = None
+                 self._split_pending = None
++                self._la = None
+                 self.config.infer_params.moe_cpu_promote_state = None
+         if self.cpu_offload:
+             host = getattr(self, "cpu_host", None)
+@@ -738,6 +790,14 @@ class BlockSparseMLP_CPU:
+         if self._split_map is not None:
+             self._split_submit_rows = bsz
+             self._split_swap_tick()
++            la_st = getattr(self, "_la", None)
++            if la_st is not None:
++                # Local patch: expert lookahead (modules/moe_lookahead.py)
++                la = self.config.infer_params.moe_cpu_promote_state.la
++                if bsz < self.cpu_host.stream_min_rows:
++                    la.step(la_st, y, bsz)
++                else:
++                    la.quiesce()
+             if self._split_spares and bsz >= self.cpu_host.stream_min_rows and self._split_pending:
+                 # The streamed prefill's stager reads worker slots a demotion may still be writing:
+                 # let the transfers land first (a prefill step is long anyway)
+diff --git a/exllamav3/modules/moe_lookahead.py b/exllamav3/modules/moe_lookahead.py
+new file mode 100644
+index 00000000..2307a491
+--- /dev/null
++++ b/exllamav3/modules/moe_lookahead.py
+@@ -0,0 +1,267 @@
++from __future__ import annotations
++import os
++import re
++import torch
++from ..ext import exllamav3_ext as ext
++
++"""
++Local patch: expert lookahead for the CPU expert split (EXL3_MOE_CPU_LOOKAHEAD=N, N predicted experts
++uploaded per split layer per decode step; 0 or unset = off).
++
++While split layer L computes, layer L+1's router is applied to L's router input. The experts it names
++that are still CPU-resident are copied into free GPU slots of L+1 by GPU kernels on a side stream
++(exllamav3_ext/cpu/moe_lookahead.cu), so L+1 mostly finds its picks in VRAM. Uploaded experts stay
++resident. With the lookahead on, every promotion goes through those kernels: the host's promote step
++(block_sparse_mlp_cpu._split_promote_step) only requests its miss promotions, reads the completion log
++and demotes cold residents to refill the free GPU slots.
++
++Needs the pinned arena registered as device-mapped (moe_cpu_host._pin_pending_chunk does that when the
++variable is set) and an extension built from this source (moe_la_step); with a stock extension the
++variable only prints a notice.
++
++Experimental and off by default. On the system it was written for (3090 on PCIe 4.0 x16, 13700K, DDR4) it
++raises the GPU hit rate (76% to 82%) but decode is slower (75 to 60 T/s): the upload kernel reads mapped host
++memory, and while it runs, the CPU hand-off kernels of the compute stream, which use mapped host memory too,
++stall. See the README section "Expert lookahead".
++"""
++
++LOOKAHEAD = int(os.environ.get("EXL3_MOE_CPU_LOOKAHEAD", 0))
++LOOKAHEAD_ROWS = int(os.environ.get("EXL3_MOE_CPU_LOOKAHEAD_ROWS", 4))    # forwards with more rows don't predict
++# Diagnostics: 1 = run the predictor but upload none of its picks (isolates the predictor's cost)
++_DRY = os.environ.get("EXL3_MOE_CPU_LOOKAHEAD_DRY", "0") != "0"
++# Blocks per expert in the upload kernel (0: one block per 8-tile run, the fastest upload). Fewer blocks make
++# the upload slower. On the test system the compute stream stalls for as long as an upload runs (both use
++# mapped host memory), so fewer blocks were slower overall: 60 T/s at 0, 58 at 128, 45 at 16, 19 at 4
++_UPLOAD_BLOCKS = int(os.environ.get("EXL3_MOE_CPU_LOOKAHEAD_BLOCKS", 0))
++_REQ_MAX = 8            # host requests per layer per step the request buffer holds
++_CAP_REQ = 1            # ... of which a select takes this many (the promote step asks for one per layer)
++_LOG_CAP = 8192         # completion log entries (a ring; the host drains it every step)
++_OPS_RING, _OPS_MAX = 512, 64
++_POOL_CAP = 64
++
++
++def _layer_number(m):
++    hit = re.search(r"layers\.(\d+)\.", m.key)
++    return int(hit.group(1)) if hit else 1 << 30
++
++
++class _LayerState:
++    pass
++
++
++class Lookahead:
++    """Lookahead state over the promote step's modules (`ps` is the _PromoteState; a module's state
++    index is its row there, which is also the layer id in the completion log)"""
++
++    def __init__(self, ps, slot_linears):
++        from ..model.model_tp_cuda import cuda_host_get_device_pointer
++        self.ps = ps
++        self.ok = False
++        mods = [m for m in ps.modules if getattr(m, "cpu_component", "text") == "text"]
++        if len(mods) != len(ps.modules):
++            raise RuntimeError("a non-text component is split")
++        devs = {torch.device(m.device) for m in mods}
++        if len(devs) != 1:
++            raise RuntimeError("split layers on more than one device")
++        self.device = dev = devs.pop()
++        if not hasattr(ext, "moe_la_step"):
++            raise RuntimeError("the extension has no moe_la_step (not built from the patched source)")
++        n = len(ps.modules)
++        with torch.cuda.device(dev):
++            self.side = torch.cuda.Stream(device = dev)
++            self.log = torch.zeros((_LOG_CAP, 4), dtype = torch.int32).pin_memory()
++            self.log_np = self.log.numpy()
++            self.log_dev = ext.pinned_cuda_view(self.log, dev.index or 0)
++            self.done = torch.zeros(1, dtype = torch.int32).pin_memory()
++            self.done_np = self.done.numpy()
++            self.done_dev = ext.pinned_cuda_view(self.done, dev.index or 0)
++            self.log_n = torch.zeros(1, dtype = torch.int32, device = dev)
++            self.seen = 0
++            self.req = torch.zeros((n, 2 + _REQ_MAX), dtype = torch.int32).pin_memory()
++            self.req_np = self.req.numpy()
++            self.req_dev = ext.pinned_cuda_view(self.req, dev.index or 0)
++            self.ops = torch.zeros((_OPS_RING, _OPS_MAX, 4), dtype = torch.int32).pin_memory()
++            self.ops_np = self.ops.numpy()
++            self.ops_dev = ext.pinned_cuda_view(self.ops, dev.index or 0)
++            self.ops_i = 0
++        self.pending_ops = [[] for _ in range(n)]
++        self.pending_req = [[] for _ in range(n)]
++        self.stats = dict(uploads = 0, skipped = 0, steps = 0)
++
++        order = sorted(range(n), key = lambda i: _layer_number(ps.modules[i]))
++        self.states = [None] * n
++        for i in order:
++            self.states[i] = self._layer_state(i, ps.modules[i], slot_linears, cuda_host_get_device_pointer)
++        # Forward order: each layer predicts for the next one; the first has no predictor
++        for a, b in zip(order, order[1:]):
++            ma, mb = ps.modules[a], ps.modules[b]
++            plain = all(getattr(ma, at, None) is None for at in ("router_pre_norm", "routed_pre_norm", "latent_in")) \
++                and not ma.alt_residual_channel and ma.hidden_size == mb.hidden_size \
++                and mb.routing_fn.__name__ == "routing_std" and mb.routing_gate is not None
++            self.states[a].target = self.states[b] if plain else None
++            self.states[b].has_predictor = plain
++        for i in order:
++            m, st = ps.modules[i], self.states[i]
++            # The module's free GPU slots become the device-side pool; from here on the select kernel owns them
++            for g in m._split_free_gpu:
++                self.pending_ops[i].append((0, 0, 0, g))
++            m._split_free_gpu = []
++            m._la = st
++        self.flush_ops()
++        self.ok = True
++
++    def _layer_state(self, i, m, slot_linears, dev_ptr):
++        host, li = m.cpu_host, m.cpu_layer_idx
++        spec = host.specs[li]
++        dev = self.device
++        if m._split_pending:
++            raise RuntimeError("transfers already in flight")
++        if not host.pinned or host.layer_blocks[li] is None or li not in host.aux:
++            raise RuntimeError(f"{m.key}: no pinned arena")
++        layout, _ = host._stream_layout(spec)
++        pd = spec["proj_dims"]
++        first = m.cpu_split_first
++        blocks = host.layer_blocks[li]
++        st = _LayerState()
++        st.index, st.module, st.first = i, m, first
++        st.target, st.has_predictor = None, False
++        parts = host._promo_parts(li, slot_linears(m, 0))
++        geom = []
++        for _, name, lin, off, nb in parts:
++            tk, tn = pd[name][0] // 16, pd[name][1] // 16
++            group, planar = layout[("g", "u", "d").index(name)]
++            tile_b = nb // (tk * tn)
++            if tile_b * tk * tn != nb:
++                raise RuntimeError(f"{m.key}: projection size is not a whole number of tiles")
++            aux_b = [(t.numel() * t.element_size() if t is not None else 0)
++                     for t in (getattr(lin, a, None) for a in ("suh", "svh", "bias"))]
++            geom += [off, tk, tn, tile_b, group, planar] + aux_b
++        st.geom = geom
++        tab_gpu = torch.zeros((first, 12), dtype = torch.long)
++        for g in range(first):
++            for p, (_, name, lin, off, nb) in enumerate(host._promo_parts(li, slot_linears(m, g))):
++                tr = lin.trellis
++                if tr.numel() * tr.element_size() != nb or not tr.is_contiguous() or tr.data_ptr() % 16:
++                    raise RuntimeError(f"{m.key}: GPU slot {g} does not have the layer's projection size")
++                tab_gpu[g, p] = tr.data_ptr()
++                for a, an in enumerate(("suh", "svh", "bias")):
++                    t = getattr(lin, an, None)
++                    if t is None:
++                        continue
++                    if t.dtype != torch.half or t.numel() * 2 != geom[9 * p + 6 + a]:
++                        raise RuntimeError(f"{m.key}: GPU slot {g} {an} differs from slot 0")
++                    tab_gpu[g, 3 + 3 * p + a] = t.data_ptr()
++        ncpu = len(blocks)
++        tab_cpu = torch.zeros((ncpu, 10), dtype = torch.long)
++        aux = host.aux[li]
++        chunk_ptr = {}
++        for c in range(ncpu):
++            ci, off = blocks[c]
++            if ci >= len(host.arena_views) or host.arena_views[ci] is None:
++                raise RuntimeError(f"{m.key}: an expert's arena chunk is not page-locked")
++            if ci not in chunk_ptr:
++                chunk_ptr[ci] = dev_ptr(host.arena_views[ci].data_ptr())
++            ptr = chunk_ptr[ci] + off
++            if ptr % 16:
++                raise RuntimeError(f"{m.key}: arena block is not 16-byte aligned")
++            tab_cpu[c, 0] = ptr
++            for p, (_, name, lin, _, _) in enumerate(parts):
++                for a, an in enumerate(("suh", "svh", "bias")):
++                    lst = aux.get(f"{an}_{name}")
++                    t = lst[c] if lst is not None else None
++                    if t is None or not geom[9 * p + 6 + a]:
++                        continue
++                    if t.dtype != torch.half or t.numel() * 2 != geom[9 * p + 6 + a] or t.device != dev:
++                        raise RuntimeError(f"{m.key}: worker expert {c} {an} differs from the GPU slots")
++                    tab_cpu[c, 1 + 3 * p + a] = t.data_ptr()
++        with torch.cuda.device(dev):
++            st.tab_gpu = tab_gpu.to(dev)
++            st.tab_cpu = tab_cpu.to(dev)
++            st.inflight = torch.zeros(ncpu, dtype = torch.uint8, device = dev)
++            st.pool = torch.zeros(_POOL_CAP, dtype = torch.int32, device = dev)
++            st.pool_n = torch.zeros(1, dtype = torch.int32, device = dev)
++            st.plan = torch.zeros((LOOKAHEAD + _CAP_REQ, 3), dtype = torch.int32, device = dev)
++            st.plan_n = torch.zeros(1, dtype = torch.int32, device = dev)
++            st.req_seen = torch.zeros(1, dtype = torch.int32, device = dev)
++            st.req_ptr = self.req_dev[i].data_ptr()
++            cfg = m.routing_cfg
++            st.logits = torch.empty((LOOKAHEAD_ROWS, m.num_experts), dtype = cfg.logits_dtype, device = dev)
++            st.sel = torch.empty((LOOKAHEAD_ROWS, m.num_experts_per_tok), dtype = torch.long, device = dev)
++            st.w = torch.empty((LOOKAHEAD_ROWS, m.num_experts_per_tok), dtype = torch.half, device = dev)
++        return st
++
++    def _select(self, st, pred):
++        """Select + upload + commit for the layer of `st` (pred: its predicted picks or None)"""
++        m = st.module
++        issued = ext.moe_la_step(
++            st.index, pred, m._split_map, st.first, st.inflight, st.pool, st.pool_n, st.plan, st.plan_n,
++            st.req_ptr, st.req_seen, LOOKAHEAD if pred is not None and not _DRY else 0, _CAP_REQ,
++            st.tab_cpu, st.tab_gpu, st.geom, self.log_dev.data_ptr(), _LOG_CAP, self.log_n,
++            self.done_dev.data_ptr(), self.side.cuda_stream, _UPLOAD_BLOCKS)
++        if not issued:
++            self.stats["skipped"] += 1
++
++    def step(self, st, y, bsz):
++        """Called from a split layer's submit on a decode-size forward, right after its routing: predict
++        the next split layer's picks from this layer's router input and start their uploads"""
++        if not st.has_predictor:
++            # No layer predicts for this one: its host requests still need a select
++            self._select(st, None)
++        t = st.target
++        if t is None:
++            return
++        if bsz > LOOKAHEAD_ROWS or y.dtype != torch.half and y.dtype != torch.float:
++            self._select(t, None)
++            return
++        from .block_sparse_mlp_routing import _gate_t
++        cfg = t.module.routing_cfg
++        _gate_t(cfg)
++        sel = t.sel[:bsz]
++        ext.routing_std(y, cfg.gate_tensor, t.logits[:bsz], sel, t.w[:bsz], cfg.per_expert_scale,
++                        cfg.gate_tensor_t, None, cfg.gate_i8, cfg.gate_sb)
++        self._select(t, sel)
++
++    def request(self, i, r):
++        if len(self.pending_req[i]) < _REQ_MAX:
++            self.pending_req[i].append(r)
++
++    def flush_requests(self):
++        for i, rs in enumerate(self.pending_req):
++            if not rs:
++                continue
++            row = self.req_np[i]
++            row[2:2 + len(rs)] = rs
++            row[1] = len(rs)
++            row[0] += 1                 # the sequence number goes last: the select kernel reads it first
++            self.pending_req[i] = []
++
++    def flush_ops(self):
++        """Apply the queued host ops (free slots, landed demotions) in compute-stream order"""
++        dev = self.device
++        for i, ops in enumerate(self.pending_ops):
++            while ops:
++                batch, ops = ops[:_OPS_MAX], ops[_OPS_MAX:]
++                k = self.ops_i % _OPS_RING
++                self.ops_i += 1
++                self.ops_np[k, :len(batch)] = batch
++                m, st = self.ps.modules[i], self.states[i]
++                with torch.cuda.device(dev):
++                    ext.moe_la_host_ops(self.ops_dev[k].data_ptr(), len(batch), m._split_map, st.first,
++                                        st.inflight, st.pool, st.pool_n)
++            self.pending_ops[i] = []
++
++    def drain_log(self):
++        """Completed uploads since the last call, as (state index, router id, worker slot, GPU slot)"""
++        done = int(self.done_np[0]) & 0xFFFFFFFF
++        out = []
++        while self.seen != done:
++            e = self.log_np[self.seen % _LOG_CAP]
++            out.append((int(e[0]), int(e[1]), int(e[2]), int(e[3])))
++            self.seen = (self.seen + 1) & 0xFFFFFFFF
++        self.stats["uploads"] += len(out)
++        return out
++
++    def quiesce(self):
++        """Let every upload in flight land (before a prefill-size forward, whose stager reads the arena
++        and whose expert kernels may read any GPU slot)"""
++        self.side.synchronize()

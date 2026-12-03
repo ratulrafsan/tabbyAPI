@@ -1,0 +1,791 @@
+diff --git a/exllamav3/architecture/architectures.py b/exllamav3/architecture/architectures.py
+index 19b923cf..6cedac39 100644
+--- a/exllamav3/architecture/architectures.py
++++ b/exllamav3/architecture/architectures.py
+@@ -63,6 +63,7 @@ from .qwen3_moe import Qwen3MoeModel
+ from .qwen3_next import Qwen3NextModel
+ from .qwen3_vl import Qwen3VLModel
+ from .qwen3_vl_moe import Qwen3VLMoeModel
++from .sensenova_loop import SenseNovaLoopModel
+ from .seedoss import SeedOssModel
+ from .smollm3 import SmolLM3Model
+ from .solar_open_moe import SolarOpenMoeModel
+@@ -76,6 +77,7 @@ ARCHITECTURES = {
+         "config_class": m.config_class,
+         "model_class": m,
+     } for m in [
++        SenseNovaLoopModel,
+         ArceeModel,
+         AfmoeModel,
+         ApertusModel,
+diff --git a/exllamav3/architecture/dflash.py b/exllamav3/architecture/dflash.py
+index 07e59882..1b091760 100644
+--- a/exllamav3/architecture/dflash.py
++++ b/exllamav3/architecture/dflash.py
+@@ -139,7 +139,7 @@ def dflash_update_kv_from_target(
+     target_layer_ids = model.config.target_layer_ids
+     if target_layer_ids != sorted(target_layer_ids):
+         source_idx = {layer_id: idx for idx, layer_id in enumerate(sorted(target_layer_ids))}
+-        target_hidden = [target_hidden[source_idx[layer_id]] for layer_id in target_layer_ids]
++        target_hidden = [target_hidden[source_idx[layer_id]] for layer_id in target_layer_ids] + target_hidden[len(target_layer_ids):]
+ 
+     # May update a few redundant tokens when batching, but we'd never draft longer than the cache length
+     if lengths is not None:
+diff --git a/exllamav3/architecture/dflash2.py b/exllamav3/architecture/dflash2.py
+index 8884b1b0..fab51467 100644
+--- a/exllamav3/architecture/dflash2.py
++++ b/exllamav3/architecture/dflash2.py
+@@ -68,6 +68,19 @@ class DFlash2Config(DFlashConfig):
+             [float, int], ["dflash_config->output_multiplier", "output_multiplier"], 1.0))
+         self.final_logit_softcapping = float(self.read_cfg(
+             [float, int], ["dflash_config->final_logit_softcapping", "final_logit_softcapping"], 0.0))
++        # Optional list of the target features the encoder concatenates: the sorted tap ids, optionally followed
++        # by "final_postnorm" (the target's final normalized hidden state, e.g. SenseNova-Loop-9B-DFlash2)
++        sources = self.read_cfg(list, ["target_feature_sources", "loop_teacher->feature_sources"], None)
++        self.final_postnorm = False
++        if sources is not None:
++            raw_ids = sorted(i - self.tap_shift for i in self.target_layer_ids)
++            if sources == raw_ids + ["final_postnorm"]:
++                self.final_postnorm = True
++            elif sources != raw_ids:
++                raise ValueError(
++                    "DFlash2 target_feature_sources must be the sorted target_layer_ids, optionally followed by "
++                    "final_postnorm"
++                )
+         assert 0 < self.conv_kernel_size <= self.block_size, \
+             "DFlash2 conv_kernel_size must be positive and no larger than block_size"
+         assert self.conv_group_size > 0 and self.hidden_size % self.conv_group_size == 0, \
+@@ -99,7 +112,7 @@ class DFlash2Model(Model):
+             key = self.key_fc,
+             key_norm = self.key_fc_norm,
+             hidden_size = config.hidden_size,
+-            target_state_size = config.hidden_size * len(config.target_layer_ids),
++            target_state_size = config.hidden_size * (len(config.target_layer_ids) + int(config.final_postnorm)),
+             mask_token_id = config.mask_token_id,
+             rms_norm_eps = config.rms_norm_eps,
+             native_draft_len = config.block_size,
+@@ -253,9 +266,30 @@ class DFlash2Model(Model):
+             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
+         if target.logit_layer_idx is None:
+             raise ValueError("DFlash2 target has no compatible LM head")
+-        if any(not 0 <= layer_id < target.config.num_hidden_layers
+-               for layer_id in self.config.target_layer_ids):
++        # With a layer map on the target (looped models), tap ids count layer executions: map each to its
++        # (layer, visit). Blocks that honour visits read "export_state_instances"; the list of exported states
++        # stays in execution order, which is the order of the sorted ids
++        layer_map = getattr(target.config, "layer_map", None)
++        ids = self.config.target_layer_ids
++        if layer_map:
++            if any(not 0 <= i < len(layer_map) for i in ids):
++                raise ValueError("DFlash2 target_layer_ids contains an execution step outside the target's layer map")
++            instances = {}
++            for i in ids:
++                instances.setdefault(layer_map[i], set()).add(layer_map[:i].count(layer_map[i]))
++            self.draft_verifier_params.update({
++                "export_state_layers": set(instances),
++                "export_state_instances": instances,
++            })
++        elif any(not 0 <= layer_id < target.config.num_hidden_layers for layer_id in ids):
+             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
++        if self.config.final_postnorm:
++            target_norm = target.modules[target.logit_layer_idx - 1]
++            if not isinstance(target_norm, RMSNorm):
++                raise ValueError("DFlash2 final_postnorm needs the target's final RMSNorm right before its LM head")
++            self.draft_verifier_params.update({"export_state_norm_keys": {target_norm.key}})
++            # Prefill must run the target through its final norm (a normal prefill stops at the last K/V layer)
++            self.caps["prefill_to_output"] = True
+         self.attached_model = weakref.ref(target)
+         self.input_layer.attached_model = weakref.ref(target)
+ 
+diff --git a/exllamav3/architecture/qwen3_vl.py b/exllamav3/architecture/qwen3_vl.py
+index 7bdefb48..8bd1816e 100644
+--- a/exllamav3/architecture/qwen3_vl.py
++++ b/exllamav3/architecture/qwen3_vl.py
+@@ -135,8 +135,9 @@ def read_qwen3_vl_pp_config(config_dict: dict):
+     pp.rescale_factor = 1 / 255
+     pp.min_pixels = pp.size["shortest_edge"]  # Mislabeled in preprocessor_config
+     pp.max_pixels = pp.size["longest_edge"]
+-    assert pp.image_processor_type == "Qwen2VLImageProcessorFast", \
+-        "Expected image_processor_type to be 'Qwen2VLImageProcessorFast'"
++    # The slow and fast HF processors share the resize/normalize/patchify definition (SenseNova Loop ships the slow one)
++    assert pp.image_processor_type in ("Qwen2VLImageProcessorFast", "Qwen2VLImageProcessor"), \
++        "Expected image_processor_type to be 'Qwen2VLImageProcessorFast' or 'Qwen2VLImageProcessor'"
+     return pp
+ 
+ 
+diff --git a/exllamav3/architecture/sensenova_loop.py b/exllamav3/architecture/sensenova_loop.py
+new file mode 100644
+index 00000000..a0f21c7c
+--- /dev/null
++++ b/exllamav3/architecture/sensenova_loop.py
+@@ -0,0 +1,127 @@
++"""SenseNova Loop inference; shared physical layers use layer_map.
++
++The text path is the Loop forward below.  The optional vision tower is the stock Qwen3.5 one
++(Qwen3VLVisionModel); it is only loaded when vision_config is present in config.json."""
++import json
++import math
++import os
++import torch
++from .qwen3_5 import Qwen3_5VLBaseConfig, Qwen3_5BaseModel
++from .qwen3_5_mtp import Qwen3_5MTPModel
++from .qwen3_vl import Qwen3VLVisionModel
++from ..modules.transformer import TransformerBlock
++from ..modules.gated_delta_net import GatedDeltaNet
++from ..modules.loop_router import LoopRouter, merge
++
++
++def loop_plan(raw):
++    loop = raw.get("loop_settings")
++    if not isinstance(loop, dict):
++        raise ValueError("SenseNova Loop requires loop_settings")
++    n = raw["text_config"]["num_hidden_layers"]
++    start, end, count = (loop.get(k) for k in ("start", "end", "eval_count"))
++    if any(type(v) is not int for v in (n, start, end, count)) or not 0 <= start < end <= n or count < 1 or loop.get("counts") != [count]:
++        raise ValueError("Invalid or non-fixed SenseNova Loop execution plan")
++    layer_types = raw["text_config"].get("layer_types")
++    if (not isinstance(layer_types, list) or len(layer_types) != n
++        or set(layer_types) - {"full_attention", "linear_attention"} or "full_attention" not in layer_types):
++        raise ValueError("Invalid physical layer types")
++    mhc = raw.get("mhc")
++    if not isinstance(mhc, dict):
++        raise ValueError("SenseNova Loop requires mHC settings")
++    a, b, streams, iters = (mhc.get(k) for k in ("start", "end", "streams", "iterations"))
++    if (any(type(v) is not int for v in (a, b, streams, iters)) or streams not in (2, 4) or iters < 1
++        or not any(l <= a < b <= r for l, r in ((0, start), (start, end), (end, n)))
++        or type(mhc.get("fixed_identity")) is not bool):
++        raise ValueError("Invalid mHC settings or mHC crosses a loop boundary")
++    if set(mhc) - {"start", "end", "streams", "iterations", "fixed_identity", "pre_scale"}:
++        raise ValueError("Unknown mHC settings")
++    scale = mhc.get("pre_scale", 1.0)
++    if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
++        raise ValueError("Invalid mHC pre_scale")
++    return list(range(start)) + list(range(start, end)) * count + list(range(end, n))
++
++
++class SenseNovaLoopConfig(Qwen3_5VLBaseConfig):
++    arch_string = "SenseNovaLoopForConditionalGeneration"
++
++    def __init__(self, directory, **kwargs):
++        # Text-only checkpoints (no vision_config or preprocessor_config.json) skip the vision component.
++        with open(os.path.join(directory, "config.json"), encoding = "utf8") as f:
++            has_vision = isinstance(json.load(f).get("vision_config"), dict) \
++                and os.path.isfile(os.path.join(directory, "preprocessor_config.json"))
++        # The MTP head ships outside the model config (text_config.mtp_num_hidden_layers is 0): register it only
++        # when the directory holds mtp.* tensors (mtp.safetensors in a source model, model-mtp.safetensors in a quant)
++        super().__init__(
++            directory, "text_config", SenseNovaLoopModel, Qwen3VLVisionModel if has_vision else None,
++            Qwen3_5MTPModel, **kwargs
++        )
++        if any(k.startswith("mtp.") for k in self.stc.tensor_file_map):
++            # One dense full-attention layer with an output gate, sharing the target's embedding and lm_head
++            self.mtp_num_hidden_layers = 1
++            self.model_classes["mtp"] = Qwen3_5MTPModel
++        else:
++            self.mtp_num_hidden_layers = 0
++            self.model_classes.pop("mtp", None)
++        plan = loop_plan(self.config_dict)
++        if self.layer_map_str is not None or (self.layer_map is not None and self.layer_map != plan):
++            raise ValueError("Custom layer maps are not supported for SenseNova Loop")
++        self.layer_map = plan
++        self.mhc_settings = self.config_dict["mhc"]
++
++
++class LoopBlock(TransformerBlock):
++    def forward(self, x, params, out_dtype = None):
++        export_state = params.get("export_state_layers")
++        if export_state and self.layer_idx in export_state:
++            # Drafters that tap layer executions name the visits; others get the first visit
++            visits = params.get("export_state_instances")
++            export_state = params.get("layer_instance", 0) in (visits.get(self.layer_idx, (0,)) if visits else (0,))
++        else:
++            export_state = False
++        # Previous non-mHC blocks may defer their residual addition.
++        pending = params.pop("resid_pending", None)
++        if pending is not None:
++            x = x + pending
++        s = self.loop_settings
++        if self.layer_idx == s["start"]:
++            x = x.unsqueeze(-2).expand(*x.shape[:-1], s["streams"], x.shape[-1]).contiguous()
++        else:
++            x = x.unflatten(-1, (s["streams"], -1))
++        branch, post, mix = self.loop_attn.forward(x, params)
++        branch = self.attn_norm.forward(branch, params, out_dtype = torch.half)
++        branch = self.attn.forward(branch, params)
++        # Prefill stops at the last KV module, layer 31, after the Loop region.
++        if params.get("prefill") and not export_state:
++            return x.flatten(-2)
++        x = merge(x, branch, post, mix)
++        branch, post, mix = self.loop_ffn.forward(x, params)
++        branch = self.mlp_norm.forward(branch, params, out_dtype = torch.half)
++        branch = self.mlp.forward(branch, params)
++        x = merge(x, branch, post, mix)
++        if export_state:
++            states = params.get("export_states")
++            if not states:
++                states = params["export_states"] = []
++            states.append(x.mean(-2).half().clamp_(-65504.0, 65504.0))
++        return x.mean(-2) if self.layer_idx == s["end"] - 1 else x.flatten(-2)
++
++
++class SenseNovaLoopModel(Qwen3_5BaseModel):
++    config_class = SenseNovaLoopConfig
++
++    def __init__(self, config, **kwargs):
++        super().__init__(config, "model.language_model", False, **kwargs)
++        s = config.mhc_settings
++        for block in self.modules:
++            # HF stores the convolution input in BF16.  Rounding all tokens before
++            # convolution also makes the current chunk consistent with cached history.
++            if isinstance(block, TransformerBlock) and isinstance(block.attn, GatedDeltaNet):
++                block.attn.conv_round_bf16 = True
++            if isinstance(block, TransformerBlock) and s["start"] <= block.layer_idx < s["end"]:
++                block.__class__ = LoopBlock
++                block.loop_settings = s
++                block.loop_attn = LoopRouter(config, block.key + ".mhc_attn", s, config.hidden_size)
++                block.loop_ffn = LoopRouter(config, block.key + ".mhc_ffn", s, config.hidden_size)
++                block.register_submodule(block.loop_attn)
++                block.register_submodule(block.loop_ffn)
+diff --git a/exllamav3/conversion/calibration_data.py b/exllamav3/conversion/calibration_data.py
+index 5f60a737..27d0fbe0 100644
+--- a/exllamav3/conversion/calibration_data.py
++++ b/exllamav3/conversion/calibration_data.py
+@@ -108,6 +108,25 @@ def get_file_calibration(args, tokenizer):
+     lengths present a row keeps its own (shorter) length, so a chat example is never cut mid-turn
+     and never continued into the padding. Files without lengths are read as full-width rows.
+     """
++    if args["cal_data"].endswith(".jsonl"):
++        import json
++        out = []
++        with open(args["cal_data"], encoding = "utf8") as f:
++            for line in f:
++                if not line.strip():
++                    continue
++                row = json.loads(line)["input_ids"]
++                if not isinstance(row, list) or not row or any(type(t) is not int or not 0 <= t < tokenizer.actual_vocab_size for t in row):
++                    raise ValueError(f"Invalid input_ids in {args['cal_data']}, row {len(out)}")
++                out.append(torch.tensor([row[:args["cal_cols"]]], dtype = torch.long))
++                if len(out) >= args["cal_rows"]:
++                    break
++        if not out:
++            raise ValueError(f"Empty calibration file: {args['cal_data']}")
++        if len(out) < args["cal_rows"]:
++            print(f" !! Calibration file contains {len(out)} rows, less than cal_rows ({args['cal_rows']})")
++            args["cal_rows"] = len(out)
++        return out
+     from safetensors.torch import load_file
+     data = load_file(args["cal_data"])
+     packed = data["input_ids"]
+diff --git a/exllamav3/conversion/convert_model.py b/exllamav3/conversion/convert_model.py
+index c916011a..1e2e5917 100644
+--- a/exllamav3/conversion/convert_model.py
++++ b/exllamav3/conversion/convert_model.py
+@@ -17,6 +17,7 @@ from ..util import Timer, human_time
+ from ..util.tensor import save_tensor_image
+ from ..util.measures import cosine_error, sqnr
+ from .calibration_data import get_default_calibration, get_file_calibration
++from .loop_replay import replay_region
+ from .compile import compile_model, dsize
+ from .ngram import quantize_embedding
+ from .moe_affinity import make_store as make_affinity_store, merge_stores as merge_affinity_stores, \
+@@ -1509,6 +1510,50 @@ def main(args, job_state):
+         print(f" -- Affinity-weighted expert Hessians: eps {moe_aff_eps}, "
+               f"up to {args['moe_affinity_rows']:,} of {cal_tokens:,} calibration tokens sampled per layer")
+ 
++    # Loop's repeated physical blocks are a region-level transaction.  Both visits
++    # share each capture dictionary, so the converter adds their H and row counts.
++    loop = config.config_dict.get("loop_settings") if config.architecture == "SenseNovaLoopForConditionalGeneration" else None
++    loop_start = loop_end = None
++    if loop:
++        if (loop.get("eval_count") != 2 or loop.get("counts") != [2]
++            or config.mhc_settings["start"] != loop["start"] or config.mhc_settings["end"] != loop["end"]):
++            raise ValueError("Loop conversion currently requires two visits and mHC matching the loop region")
++        if len(devices) != 1 or not use_reference_state or args.get("hessians"):
++            raise ValueError("Loop conversion requires one GPU and online calibration")
++        loop_start = model.first_block_idx + loop["start"]
++        loop_end = model.first_block_idx + loop["end"]
++        if loop_start < job_state["next_module_idx"] < loop_end:
++            raise ValueError("Cannot resume inside a Loop region; resume from the preceding checkpoint")
++        if any(m.num_slices != 1 for m in model.modules[loop_start:loop_end]):
++            raise ValueError("Sliced Loop blocks are not supported for calibration")
++
++    def loop_load_original(m):
++        defer = m.can_defer_load()
++        if defer: config.stc.begin_deferred_load()
++        try:
++            m.load(device, keep_source_weights = True)
++        finally:
++            if defer: config.stc.end_deferred_load()
++        config.stc.close()
++
++    def loop_load_quantized(m):
++        from safetensors.torch import load_file
++        path = os.path.join(args["work_dir"], "qtensors", m.key + ".safetensors")
++        tensors = load_file(path, device = "cpu")
++        config.stc.set_new_tensors(tensors)
++        try:
++            m.load(device, source = tensors, keep_source_weights = True)
++        finally:
++            config.stc.set_new_tensors(None)
++
++    def loop_unload(m):
++        m.unload()
++        config.stc.close()
++        free_mem()
++
++    loop_initial_state = None
++    loop_rows = None
++    loop_bad_initial = None
+     # Iterate over modules
+     for idx, module in enumerate(model.modules):
+ 
+@@ -1527,6 +1572,29 @@ def main(args, job_state):
+             print(" !! --max_module reached, stopping job")
+             sys.exit()
+ 
++        if loop and idx == loop_start:
++            if any(p.get(idx - 1) for p in quant_preserves):
++                raise ValueError("Loop calibration does not support preserved cross-layer state")
++            loop_rows = len(state)
++            loop_bad_initial = set(bad_rows)
++            loop_initial_state = state.copy()
++            second_visit = [x.clone() for x in state]
++            replay_region(second_visit, model.modules[loop_start:loop_end], original_input_ids,
++                          bad_rows, loop_load_original, loop_unload, "Loop reference first visit")
++            # The second pass starts from the original first-pass output.  As layers
++            # are quantized, both visit states advance with the quantized layer.
++            state = state + second_visit
++            del second_visit
++            original_input_ids = original_input_ids + original_input_ids
++            quant_preserves = quant_preserves + [{} for _ in range(loop_rows)]
++            bad_rows |= {i + loop_rows for i in bad_rows}
++            print(f" -- Loop calibration: {loop_rows} rows x 2 visits; quantizing each physical layer once")
++
++        if loop and loop_start <= idx < loop_end and loop_rows is not None:
++            bad_physical_rows = {i % loop_rows for i in bad_rows}
++            bad_rows = bad_physical_rows | {i + loop_rows for i in bad_physical_rows}
++            check_bad_rows(bad_physical_rows, loop_rows)
++
+         # Collect output tensors
+         q_tensors = {}
+         capture_H = None
+@@ -1812,6 +1880,25 @@ def main(args, job_state):
+                 sqnr_ /= n
+                 check_bad_rows(bad_rows, len(state))
+ 
++        if loop and loop_start <= idx < loop_end and loop_rows is not None:
++            if {i % loop_rows for i in bad_rows} != loop_bad_initial:
++                raise ValueError("Non-finite Loop calibration row; restart from the preceding checkpoint")
++
++        if loop and idx == loop_end - 1:
++            # The preliminary second-visit input was produced with original weights.
++            # Recompute both complete visits with the newly quantized physical layers
++            # so the state passed to the epilogue reflects the actual model.
++            original_input_ids = original_input_ids[:loop_rows]
++            bad_rows = {i % loop_rows for i in bad_rows}
++            module.unload()
++            state = loop_initial_state
++            loop_initial_state = None
++            for visit in range(2):
++                replay_region(state, model.modules[loop_start:loop_end], original_input_ids,
++                              bad_rows, loop_load_quantized, loop_unload, f"Loop quantized replay {visit + 1}/2")
++            quant_preserves = [{idx: {}} for _ in range(loop_rows)]
++            print(" -- Loop quantized replay completed for both visits", flush = True)
++
+         # Feedback after module. Trim first so the reported RSS reflects what the job actually
+         # retains, not what the allocator happens to be holding
+         malloc_trim()
+@@ -1826,7 +1913,7 @@ def main(args, job_state):
+ 
+         # Checkpoint
+         job_state["next_module_idx"] = idx + 1
+-        if can_resume_quant and \
++        if can_resume_quant and not (loop and loop_start <= idx < loop_end - 1) and \
+             time.time() > last_checkpoint_time + args["checkpoint_interval"] and \
+             (args.get("last_checkpoint_index", -1) < 0 or idx <= args["last_checkpoint_index"]):
+             print(f" -- Saving checkpoint")
+diff --git a/exllamav3/conversion/loop_replay.py b/exllamav3/conversion/loop_replay.py
+new file mode 100644
+index 00000000..087fb0de
+--- /dev/null
++++ b/exllamav3/conversion/loop_replay.py
+@@ -0,0 +1,26 @@
++"""Serial calibration traversal of a shared-weight Loop region."""
++import torch
++
++
++def replay_region(rows, modules, input_ids, bad_rows, load_module, unload_module, label):
++    """Run one visit through a region; callers choose original or quantized weights.
++
++    Rows are owned by the caller and replaced as each layer advances. No recurrent
++    inference cache is used: each calibration row starts at position zero.
++    """
++    for module in modules:
++        print(f' -- {label}: {module.key}', flush=True)
++        load_module(module)
++        try:
++            for i, row in enumerate(rows):
++                if i in bad_rows:
++                    continue
++                params = {'attn_mode': 'flash_attn_nc', 'input_ids': input_ids[i], 'quant_preserve': {}}
++                x = module.prepare_for_device(row, params)
++                result = module.forward(x, params)
++                if not torch.isfinite(result).all().item():
++                    raise ValueError(f'Non-finite Loop calibration state in row {i}, {module.key}')
++                rows[i] = result.cpu()
++        finally:
++            unload_module(module)
++    return rows
+diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
+index fe53b5c3..9c2f6cf2 100644
+--- a/exllamav3/generator/generator.py
++++ b/exllamav3/generator/generator.py
+@@ -473,6 +473,8 @@ class Generator:
+             draft_model.attach_to(model)
+         self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
+         self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
++        if self.mtp_draft and self.target_recurrent:
++            self._warn_inexact_mtp(cache)
+ 
+         # Confidence-calibrated draft truncation (draft model + dynamic draft, any mode). For
+         # DFlash the fixed-size drafted block is truncated before verification; for AR draft
+@@ -506,6 +508,31 @@ class Generator:
+             self.sparse_head.benchmark()
+ 
+ 
++    @staticmethod
++    def _warn_inexact_mtp(cache):
++        """
++        Greedy MTP output equals plain greedy decoding only if a verify-pass row computes exactly what the same token
++        does in a one-token decode step. Two library defaults break that for a recurrent (GDN) target; note it, since the
++        difference is silent (rare near-tie flips, which then compound). Quality is unaffected.
++        """
++        log = logging.getLogger(__name__)
++        half_state = any(
++            getattr(l, "recurrent_state", None) is not None and l.recurrent_state.dtype == torch.half
++            for l in cache.get_all_recurrent_layers().values()
++        )
++        if half_state:
++            log.info(
++                "MTP drafting with an fp16 recurrent state: greedy output can differ from plain decoding at near-ties "
++                "(both are valid outputs). For bit-identical output use Cache(recurrent_dtype = torch.float)."
++            )
++        if torch.version.hip is None and os.environ.get("EXL3_INT8_GEMV", "2") != "0":
++            log.info(
++                "MTP drafting with EXL3_INT8_GEMV on (the default): 1-2 row calls use the int8-activation GEMV and wider "
++                "verify calls the fp16 kernel, so greedy output can differ from plain decoding at near-ties (both are valid "
++                "outputs). For bit-identical output set EXL3_INT8_GEMV=0 before the model loads."
++            )
++
++
+     def num_remaining_jobs(self):
+         return len(self.pending_jobs) + len(self.active_jobs)
+ 
+diff --git a/exllamav3/generator/job.py b/exllamav3/generator/job.py
+index dfab6861..4a5d4e7e 100644
+--- a/exllamav3/generator/job.py
++++ b/exllamav3/generator/job.py
+@@ -1644,6 +1644,8 @@ class Job:
+                 # last cache-writing layer, before final norm. (A drafter fed the last decoder layer's output takes
+                 # the regular prefill, which runs through that layer)
+                 to_output = gen.mtp_draft and not (dm is not None and dm.caps.get("draft_uses_target_cache"))
++                # So does a DFlash-type drafter whose encoder takes the final normalized state as a feature
++                to_output = to_output or (dm is not None and dm.caps.get("prefill_to_output", False))
+                 if to_output:
+                     params["last_tokens_only"] = 1
+                 then = partial(self.update_draft_from_prefill, seq, prefill_ids, prefill_start) if dm else None
+diff --git a/exllamav3/model/model.py b/exllamav3/model/model.py
+index ef6c63af..0c4ff275 100644
+--- a/exllamav3/model/model.py
++++ b/exllamav3/model/model.py
+@@ -119,6 +119,12 @@ class Model(Model_TPMixin, Model_LSMixin):
+         Prepare list of (module, instance_num, original_idx) for mapped layers
+         """
+ 
++        # The layer map describes the text model; other components (vision) run their layers once
++        if getattr(self, "component", "text") != "text":
++            self.fwd_modules = [(m, 0, idx) for idx, m in enumerate(self.modules)]
++            self.last_kv_module_idx_instance = (self.last_kv_module_idx, 0)
++            return
++
+         # Parse layer map string
+         if self.config.layer_map is None and self.config.layer_map_str:
+             self.config.layer_map = parse_int_list(
+diff --git a/exllamav3/modules/gated_delta_net.py b/exllamav3/modules/gated_delta_net.py
+index 637b6c2b..8851ea43 100644
+--- a/exllamav3/modules/gated_delta_net.py
++++ b/exllamav3/modules/gated_delta_net.py
+@@ -770,6 +770,8 @@ class GatedDeltaNet(Module):
+ 
+         self.a_log = None
+         self.dt_bias = None
++        self.dt_bias_source = dt_bias
++        self.conv_round_bf16 = False
+         self.conv1d_weight = None
+         self.conv1d_weight_flat = None
+         self.conv1d_bias = None
+@@ -1031,7 +1033,12 @@ class GatedDeltaNet(Module):
+             self.a_log = self.config.stc.get_tensor(self.key_a_log, self.device, optional = False, allow_bf16 = True)
+             # Kimi Linear stores A_log as (1, 1, H, 1); the kernels take it as (H,)
+             self.a_log = self.a_log.reshape(-1)
+-            self.dt_bias = self.config.stc.get_tensor(self.key_dt_bias, self.device, optional = False, allow_bf16 = True)
++            self.dt_bias = self.config.stc.get_tensor(self.key_dt_bias, self.device, optional = False, allow_bf16 = True, no_defer = True)
++            self.dt_bias_source = self.dt_bias
++            # Cast only after loading: a deferred tensor would otherwise be copied before it is filled.
++            # Fused GDN kernels take dt_bias as bf16; some checkpoints store it as fp32.
++            if self.dt_bias.dtype == torch.float:
++                self.dt_bias = self.dt_bias.to(torch.bfloat16)
+         if self.key_conv1d_weight is not None:
+             # no_defer: load_local concatenates/flattens (copies) these immediately, which a
+             # deferred (unfilled) tensor would corrupt
+@@ -1060,6 +1067,7 @@ class GatedDeltaNet(Module):
+         self.prealloc_qkvz_carrier = None
+         self.a_log = None
+         self.dt_bias = None
++        self.dt_bias_source = None
+         self.conv1d_weight = None
+         self.conv1d_weight_flat = None
+         self.conv1d_bias = None
+@@ -1423,7 +1431,7 @@ class GatedDeltaNet(Module):
+             b = self.b_proj.forward(x, params)
+             a = self.a_proj.forward(x, params)
+ 
+-            if _conv_token_major and bsz * seqlen > 32:
++            if _conv_token_major and bsz * seqlen > 32 and not self.conv_round_bf16:
+                 mixed_qkv, conv_token_major = qkv, True   # the decode kernel wants channel-major bf16
+             else:
+                 mixed_qkv = qkv.transpose(1, 2).to(torch.bfloat16).contiguous()
+@@ -1493,7 +1501,7 @@ class GatedDeltaNet(Module):
+         t = super().get_tensors()
+         for x, k in [
+             (self.a_log, self.key_a_log),
+-            (self.dt_bias, self.key_dt_bias),
++            (self.dt_bias_source, self.key_dt_bias),
+             (self.conv1d_weight, self.key_conv1d_weight),
+             (self.conv1d_bias, self.key_conv1d_bias),
+         ]:
+diff --git a/exllamav3/modules/loop_router.py b/exllamav3/modules/loop_router.py
+new file mode 100644
+index 00000000..316bcbe9
+--- /dev/null
++++ b/exllamav3/modules/loop_router.py
+@@ -0,0 +1,103 @@
++"""SenseNova Loop's FP32 router (distinct from DeepSeek hyperconnections)."""
++import os
++import torch
++import torch.nn.functional as F
++from .module import Module
++
++
++def route(residual, weight, bias, streams, iterations, fixed_identity, pre_scale):
++    if (os.environ.get("EXL3_LOOP_ROUTER_TRITON", "1") != "0" and
++        residual.is_cuda and residual.is_contiguous() and weight.is_contiguous() and bias.is_contiguous() and
++        residual.dtype in (torch.float16, torch.bfloat16, torch.float32) and
++        weight.dtype == bias.dtype == torch.float32 and streams in (2, 4) and
++        residual.ndim >= 2 and residual.shape[-2] == streams and residual.shape[-1] > 0 and
++        streams * residual.shape[-1] <= 16384 and weight.device == bias.device == residual.device and
++        weight.shape == (2 * streams + (0 if fixed_identity else streams * streams), streams * residual.shape[-1]) and
++        bias.shape == (weight.shape[0],) and not residual.requires_grad and
++        not weight.requires_grad and not bias.requires_grad):
++        try:
++            from .loop_router_triton import route_triton
++        except ImportError:
++            pass
++        else:
++            return route_triton(residual, weight, bias, streams, iterations, fixed_identity, pre_scale)
++    with torch.autocast(device_type = residual.device.type, enabled = False):
++        flat = residual.flatten(-2).float()
++        normalized = flat * torch.rsqrt(flat.square().mean(-1, keepdim = True) + 1e-6)
++        logits = F.linear(normalized, weight, bias)
++        pre = logits[..., :streams].sigmoid()
++        post = 2 * logits[..., streams:2 * streams].sigmoid()
++        if fixed_identity:
++            mix = torch.eye(streams, device = flat.device, dtype = torch.float32).expand(
++                *flat.shape[:-1], streams, streams)
++        else:
++            mix = logits[..., 2 * streams:].unflatten(-1, (streams, streams)).float()
++            for _ in range(iterations):
++                mix = mix - torch.logsumexp(mix, dim = -1, keepdim = True)
++                mix = mix - torch.logsumexp(mix, dim = -2, keepdim = True)
++            mix = mix.exp()
++        branch = torch.matmul(pre.to(residual.dtype).unsqueeze(-2), residual).squeeze(-2)
++        if pre_scale != 1.0:
++            branch = branch * pre_scale
++        return branch, post, mix
++
++
++def merge(residual, branch, post, mix):
++    # The mixing is an elementwise sum in a fixed stream order, not torch.matmul: a cuBLAS matmul of fp32 tensors
++    # picks its kernel by the batch (row) count and, with TF32 enabled (NGC containers set
++    # TORCH_ALLOW_TF32_CUBLAS_OVERRIDE), runs a single row in TF32 but several rows in exact fp32. That made a row of
++    # a verify pass or a prefill differ from the same token decoded alone (~4e-4 per merge). This form is exact fp32
++    # and gives each row the same bits whatever the row count.
++    # All-fp32 CUDA tensors (what the Loop block passes): one fused kernel with the same bits as the form below
++    if (os.environ.get("EXL3_LOOP_ROUTER_TRITON", "1") != "0" and residual.is_cuda and
++        residual.dtype == branch.dtype == post.dtype == mix.dtype == torch.float32 and
++        residual.ndim >= 2 and residual.shape[-2] in (2, 4) and 0 < residual.shape[-1] <= 16384 and
++        branch.shape == residual.shape[:-2] + residual.shape[-1:] and post.shape == residual.shape[:-1] and
++        mix.shape == residual.shape[:-1] + residual.shape[-2:-1] and
++        residual.is_contiguous() and branch.is_contiguous() and post.is_contiguous() and mix.is_contiguous() and
++        branch.device == post.device == mix.device == residual.device and
++        not residual.requires_grad and not branch.requires_grad):
++        try:
++            from .loop_router_triton import merge_triton
++        except ImportError:
++            pass
++        else:
++            return merge_triton(residual, branch, post, mix)
++    with torch.autocast(device_type = residual.device.type, enabled = False):
++        mix = mix.to(residual.dtype).float()
++        res = residual.float()
++        mixed = mix[..., :, 0:1] * res[..., 0:1, :]
++        for j in range(1, res.shape[-2]):
++            mixed = mixed + mix[..., :, j:j + 1] * res[..., j:j + 1, :]
++        return mixed.to(residual.dtype) + post.to(branch.dtype).unsqueeze(-1) * branch.unsqueeze(-2)
++
++
++class LoopRouter(Module):
++    def __init__(self, config, key, settings, hidden_size):
++        super().__init__(config, key, None)
++        self.settings = settings
++        self.hidden_size = hidden_size
++        self.weight = self.bias = None
++
++    def load(self, device, **kwargs):
++        super().load(device, **kwargs)
++        self.weight = self.config.stc.get_tensor(self.key + ".weight", device, no_defer = True, arena = False).float().contiguous()
++        self.bias = self.config.stc.get_tensor(self.key + ".bias", device, no_defer = True, arena = False).float().contiguous()
++
++    def unload(self):
++        super().unload()
++        self.weight = self.bias = None
++
++    def get_tensors(self):
++        return {self.key + ".weight": self.weight.contiguous(), self.key + ".bias": self.bias.contiguous()}
++
++    def weights_numel(self):
++        s = self.settings["streams"]
++        return (2 * s + (0 if self.settings["fixed_identity"] else s * s)) * (s * self.hidden_size + 1)
++
++    def optimizer_targets(self):
++        return []
++
++    def forward(self, x, params, out_dtype = None):
++        s = self.settings
++        return route(x, self.weight, self.bias, s["streams"], s["iterations"], s["fixed_identity"], s.get("pre_scale", 1.0))
+diff --git a/exllamav3/modules/loop_router_triton.py b/exllamav3/modules/loop_router_triton.py
+new file mode 100644
+index 00000000..5ca7d6da
+--- /dev/null
++++ b/exllamav3/modules/loop_router_triton.py
+@@ -0,0 +1,110 @@
++"""Fused SenseNova Loop mHC routing, one program per token row."""
++import torch
++import triton
++import triton.language as tl
++
++
++class _on_device:
++    """Triton compiles for and launches on torch's current device: select the tensors' device for the launch
++    (a model on the second GPU, or split over two, otherwise fails or runs the wrong kernel image)"""
++    __slots__ = ("idx", "prev")
++
++    def __init__(self, device):
++        self.idx = device.index if device.index is not None else torch.cuda.current_device()
++
++    def __enter__(self):
++        self.prev = torch.cuda.current_device()
++        if self.prev != self.idx:
++            torch.cuda.set_device(self.idx)
++
++    def __exit__(self, *exc):
++        if self.prev != self.idx:
++            torch.cuda.set_device(self.prev)
++        return False
++
++
++@triton.jit
++def _route(X, W, B, Branch, Post, Mix, H: tl.constexpr, S: tl.constexpr,
++           ITER: tl.constexpr, FIXED: tl.constexpr, SCALE: tl.constexpr,
++           N: tl.constexpr, BN: tl.constexpr, O: tl.constexpr, BO: tl.constexpr):
++    row = tl.program_id(0)
++    i = tl.arange(0, BN)
++    x = tl.load(X + row * N + i, i < N, 0).to(tl.float32)
++    inv = tl.rsqrt(tl.sum(x * x, 0) / N + 1.e-6)
++    o = tl.arange(0, BO)
++    k = tl.arange(0, 512)
++    acc = tl.full((BO, 512), 0, tl.float32)
++    for start in range(tl.cdiv(N, 512)):
++        idx = start * 512 + k
++        v = tl.load(X + row * N + idx, idx < N, 0).to(tl.float32) * inv
++        w = tl.load(W + o[:, None] * N + idx[None, :],
++                    (o[:, None] < O) & (idx[None, :] < N), 0)
++        acc += w * v[None, :]
++    logits = tl.sum(acc, 1) + tl.load(B + o, o < O, 0)
++    s = tl.arange(0, S)
++    pre = 1. / (1. + tl.exp(-tl.gather(logits, s, 0)))
++    post = 2. / (1. + tl.exp(-tl.gather(logits, s + S, 0)))
++    tl.store(Post + row * S + s, post)
++    if FIXED:
++        m = tl.where(s[:, None] == s[None, :], 1., 0.)
++    else:
++        mi = 2 * S + s[:, None] * S + s[None, :]
++        m = tl.reshape(tl.gather(logits, tl.reshape(mi, (S * S,)), 0), (S, S))
++        for _ in range(ITER):
++            maximum = tl.max(m, 1)
++            m = m - (maximum + tl.log(tl.sum(tl.exp(m - maximum[:, None]), 1)))[:, None]
++            maximum = tl.max(m, 0)
++            m = m - (maximum + tl.log(tl.sum(tl.exp(m - maximum[None, :]), 0)))[None, :]
++        m = tl.exp(m)
++    tl.store(Mix + row * S * S + s[:, None] * S + s[None, :], m)
++    h = tl.arange(0, triton.next_power_of_2(H))
++    result = tl.full((triton.next_power_of_2(H),), 0, tl.float32)
++    for j in tl.static_range(S):
++        gate = tl.sum(tl.where(s == j, pre, 0), 0).to(X.dtype.element_ty, fp_downcast_rounding = "rtne").to(tl.float32)
++        value = tl.load(X + row * N + j * H + h, h < H, 0).to(tl.float32)
++        result += gate * value
++    result = result.to(X.dtype.element_ty, fp_downcast_rounding = "rtne").to(tl.float32) * SCALE
++    tl.store(Branch + row * H + h, result.to(X.dtype.element_ty, fp_downcast_rounding = "rtne"), h < H)
++
++
++def route_triton(residual, weight, bias, streams, iterations, fixed_identity, pre_scale):
++    hidden = residual.shape[-1]
++    rows = residual.numel() // (streams * hidden)
++    shape = residual.shape[:-2]
++    branch = torch.empty((*shape, hidden), dtype = residual.dtype, device = residual.device)
++    post = torch.empty((*shape, streams), dtype = torch.float32, device = residual.device)
++    mix = torch.empty((*shape, streams, streams), dtype = torch.float32, device = residual.device)
++    if rows:
++        n = streams * hidden
++        outputs = 2 * streams + (0 if fixed_identity else streams * streams)
++        with _on_device(residual.device):
++            _route[(rows,)](residual, weight, bias, branch, post, mix, hidden, streams,
++                            iterations, fixed_identity, pre_scale, n, triton.next_power_of_2(n),
++                            outputs, triton.next_power_of_2(outputs), enable_fp_fusion = False)
++    return branch, post, mix
++
++
++@triton.jit
++def _merge(X, Branch, Post, Mix, Out, H: tl.constexpr, S: tl.constexpr, BH: tl.constexpr):
++    # out[i] = sum_j mix[i, j] * x[j] + post[i] * branch, in fp32 and in stream order: the same bits as the
++    # torch form in loop_router.merge (enable_fp_fusion is off at the launch, so no product is contracted)
++    row = tl.program_id(0)
++    h = tl.arange(0, BH)
++    branch = tl.load(Branch + row * H + h, h < H, 0)
++    for i in tl.static_range(S):
++        acc = tl.load(Mix + row * S * S + i * S) * tl.load(X + row * S * H + h, h < H, 0)
++        for j in tl.static_range(1, S):
++            acc += tl.load(Mix + row * S * S + i * S + j) * tl.load(X + (row * S + j) * H + h, h < H, 0)
++        acc += tl.load(Post + row * S + i) * branch
++        tl.store(Out + (row * S + i) * H + h, acc, h < H)
++
++
++def merge_triton(residual, branch, post, mix):
++    streams, hidden = residual.shape[-2], residual.shape[-1]
++    rows = residual.numel() // (streams * hidden)
++    out = torch.empty_like(residual)
++    if rows:
++        with _on_device(residual.device):
++            _merge[(rows,)](residual, branch, post, mix, out, hidden, streams, triton.next_power_of_2(hidden),
++                            enable_fp_fusion = False)
++    return out
